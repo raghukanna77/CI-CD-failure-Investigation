@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.1
+- **Version:** 1.2
 - **Date:** 2026-12-22
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 4
-  and the planned Phase 5-17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 5
+  and the planned Phase 6-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,7 +11,7 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 4)
+### Implemented today (through Phase 5)
 
 ```
 Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
@@ -19,14 +19,17 @@ Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> Postgr
                                ├── /health, /health/ready
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
                                ├── /api/v1/organizations/*, /api/v1/repositories/*
-                               └── /api/v1/github/*, /api/v1/organizations/*/github/*
+                               ├── /api/v1/github/*, /api/v1/organizations/*/github/*
+                               └── /api/v1/webhooks/github (HMAC-SHA256 verified)
                                         │
                                         └──HTTPS──> GitHub REST API (App JWT / installation token)
+GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 ```
 
 - One backend process, modular monolith. GitHub OAuth login with server-side
   sessions; organisation-scoped RBAC; GitHub App installation linking and
-  repository metadata sync.
+  repository metadata sync; verified webhook ingestion of installation,
+  repository, workflow run and workflow job events.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
   (`docker-compose.yml`).
 - Configuration comes from environment variables / `.env`
@@ -36,10 +39,9 @@ Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> Postgr
 ### Planned (not built)
 
 - React frontend (Phase 12).
-- GitHub webhook receiver (Phase 5).
 - Log retrieval, sanitisation and storage (Phase 6-7).
 - Investigation engine, evidence graph, optional LLM adapter (Phase 8-10).
-- Celery + Redis workers (Phase 11).
+- Celery + Redis workers (Phase 11); investigation enqueue on webhook events.
 - Application containers (Phase 17).
 
 Threats below cover both what exists and what is about to be built, because
@@ -73,7 +75,7 @@ security decisions made in Phase 3-6 are expensive to reverse.
 | B4 | Backend → Redis | TCP + password (planned) | Not built |
 | B5 | Backend → Celery workers | Redis broker (planned) | Not built |
 | B6 | Backend → GitHub API | HTTPS + App JWT (RS256, 9 min) / cached installation token | Implemented |
-| B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 (planned) | Not built |
+| B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 over raw body; delivery ID idempotency; 1 MB body cap | Implemented (rate limiting planned) |
 | B8 | GitHub logs → parser | Untrusted bytes (planned) | Not built |
 | B9 | Containers → host | Docker isolation | Partial (Postgres only; no app image yet) |
 
@@ -104,16 +106,22 @@ Planned / Accepted.
 
 ### T01 — Forged GitHub webhook (Spoofing) — High
 
-- **Component:** future `POST /api/v1/webhooks/github`.
+- **Component:** `POST /api/v1/webhooks/github`.
 - **Scenario:** attacker posts a fake `workflow_run` event to trigger expensive
   processing, or fabricates a failure to poison investigations.
 - **Impact:** resource exhaustion, false investigations, corrupted analytics.
-- **Mitigation:** HMAC-SHA256 over the raw body using the webhook secret;
-  constant-time comparison (`hmac.compare_digest`); reject missing/invalid
-  signature with `401`; verify `X-GitHub-Event` and `X-GitHub-Delivery`.
+- **Mitigation:** HMAC-SHA256 over the exact raw body using the webhook secret;
+  constant-time comparison (`hmac.compare_digest`); header length cap; missing,
+  malformed or invalid signature rejected with `401` without detail;
+  `X-GitHub-Event`, `X-GitHub-Delivery` and `Content-Type` validated after the
+  signature; endpoint fails closed with `503` when the secret is unset; no
+  secret, signature or raw payload is logged.
 - **Verification test:** valid signature accepted; tampered body rejected;
-  missing header rejected; wrong secret rejected.
-- **Status:** **Planned — Phase 5.** No webhook code exists.
+  missing header rejected; wrong secret rejected; unconfigured secret returns
+  `503` (`backend/tests/integration/test_webhooks.py`,
+  `backend/tests/unit/test_webhook_signature.py`).
+- **Status:** **Implemented — Phase 5.** Rate limiting on the unauthenticated
+  endpoint remains **Planned** (Phase 11/15).
 
 ### T02 — Login CSRF / OAuth code injection (Spoofing) — High
 
@@ -149,17 +157,20 @@ Planned / Accepted.
 
 ### T04 — Webhook replay / duplicate delivery (Tampering) — Medium
 
-- **Component:** webhook persistence.
+- **Component:** `POST /api/v1/webhooks/github`, `webhook_deliveries`.
 - **Scenario:** a valid delivery is replayed to create duplicate workflow runs
   and investigations.
 - **Impact:** duplicate work, inflated analytics, race conditions.
 - **Mitigation:** `webhook_deliveries.delivery_id UNIQUE`; insert-first
-  idempotency; unique `(repository_id, github_run_id, run_attempt)`; enqueue
-  only after the delivery row commits.
-- **Verification test:** same delivery ID twice → one row, one task; concurrent
-  insert handled via unique violation.
-- **Status:** **Planned — Phase 5.** Schema proposed in
-  `docs/database/er-diagram.md`.
+  idempotency inside the same transaction as the state change; unique
+  `(repository_id, github_run_id, run_attempt)`; duplicate deliveries return
+  `200 {"status": "duplicate"}` without re-applying the payload.
+- **Verification test:** same delivery ID twice (even with a different body) →
+  one delivery row, one workflow run, first payload preserved;
+  `test_duplicate_delivery_is_idempotent` in
+  `backend/tests/integration/test_webhooks.py`.
+- **Status:** **Implemented — Phase 5.** Enqueueing an investigation job after
+  the delivery commit arrives with Celery in Phase 11.
 
 ### T05 — Mass assignment on repository settings (Tampering) — Medium
 
@@ -338,8 +349,9 @@ Planned / Accepted.
 - **Verification test:** N requests over the limit → `429`; oversized body →
   `413`.
 - **Status:** **Partial.** Request body size limit (default 1 MB, chunked
-  bodies counted) returns `413` with tests; rate limiting and pagination caps
-  are **Planned** (Phase 5/11).
+  bodies counted) returns `413` with tests; webhook body cap
+  (`WEBHOOK_MAX_BODY_BYTES`) and signature rejection bound unauthenticated
+  webhook work. Rate limiting is **Planned** (Phase 11/15).
 
 ### T16 — SQL injection (Elevation of privilege) — Medium
 
@@ -363,8 +375,8 @@ Planned / Accepted.
   `GITHUB_TOKEN`.
 - **Verification test:** CI jobs fail on high/critical findings.
 - **Status:** **Partial.** Lockfile exists; no CI scanning yet.
-  **Open finding:** `pytest 8.4.2` → `PYSEC-2026-1845`, fixed in `9.0.3`
-  (development-only dependency; see risk register).
+  `pytest` was upgraded to 9.2.0 (fixes `PYSEC-2026-1845`); `cryptography`
+  upgraded to 50.0.2; `pip-audit` reports no known vulnerabilities.
 
 ### T18 — Over-privileged containers (Elevation of privilege) — Medium
 
@@ -440,13 +452,15 @@ Planned / Accepted.
 | Limitation | Impact | Revisit |
 |---|---|---|
 | CSRF token for browser mutations | `SameSite=Lax` only; cross-site POSTs blocked by modern browsers | Phase 12 |
-| No rate limiting on API/auth/GitHub endpoints | Do not expose publicly until implemented | Phase 11/15 |
-| GitHub webhooks not implemented yet | Run data is not ingested; installation sync is pull-only | Phase 5 |
+| No rate limiting on API/auth/GitHub/webhook endpoints | Do not expose publicly until implemented; webhook requires a valid HMAC signature and is body-capped | Phase 11/15 |
+| Webhook payloads stored verbatim (bounded by `WEBHOOK_MAX_BODY_BYTES`) | Payloads of ignored events are retained in `webhook_deliveries` until retention jobs exist | Phase 6/11 |
+| Webhook ingestion is synchronous in the request | Large bursts can hold DB connections until Celery workers are introduced | Phase 11 |
+| Workflow metadata is ingested for every installation repository | Storage grows for unmonitored repos; investigation trigger will filter by `monitoring_enabled` | Phase 11 |
 | Installation tokens cached per process | Multi-worker deployments mint one token per worker; unlink removes local rows but GitHub token expires on its TTL | Phase 11/17 |
 | Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
 | No TLS to PostgreSQL locally | Loopback only | Phase 17 |
 | Secret detection is pattern-based | Will miss unknown formats | Phase 6, documented |
-| No audit trail for investigations | No investigations exist yet | Phase 5/7 |
+| No audit trail for investigations | No investigations exist yet | Phase 7/11 |
 | `pytest` Starlette/httpx deprecation warning | Test tooling only, no runtime impact | Upstream `httpx2` support |
 
 ## 8. Risk register (summary)
@@ -454,7 +468,7 @@ Planned / Accepted.
 | ID | Threat | Severity | Status | Target phase |
 |---|---|---|---|---|
 | T09 | Cross-tenant IDOR | Critical | Partial (org/repo done) | 3/5+ |
-| T01 | Forged webhook | High | Planned | 5 |
+| T01 | Forged webhook | High | **Implemented** | 5 |
 | T02 | Login CSRF | High | **Implemented** | 3 |
 | T03 | Session theft | High | **Implemented** | 3 |
 | T22 | Installation hijacking | High | **Implemented** | 4 |
@@ -466,11 +480,11 @@ Planned / Accepted.
 | T14 | Archive bomb / zip slip | High | Planned | 6 |
 | T17 | Supply-chain compromise | High | Partial | 2/10 |
 | T19 | Prompt injection | High | Planned | 7 |
-| T04 | Webhook replay | Medium | Planned | 5 |
+| T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
 | T06 | Log/terminal injection | Medium | Planned | 6/8 |
 | T07 | Missing audit trail | Medium | Partial | 3/7 |
-| T15 | Unauthenticated DoS | Medium | Partial | 5/11 |
+| T15 | Unauthenticated DoS | Medium | Partial (body cap, webhook HMAC) | 11/15 |
 | T16 | SQL injection | Medium | Implemented by construction | - |
 | T18 | Container privilege | Medium | Planned | 11 |
 | T20 | Malicious agent skill | Medium | Partial | now |
@@ -480,9 +494,9 @@ Planned / Accepted.
 
 Re-run this threat model when:
 
-- authentication or authorization is added (Phase 4),
+- authentication or authorization is added (Phase 3/4),
 - the webhook receiver is added (Phase 5),
 - log storage/parsing is added (Phase 6),
-- an LLM adapter is added (Phase 7),
-- the first container image is built (Phase 11),
+- an LLM adapter is added (Phase 10),
+- the first container image is built (Phase 17),
 - any new external integration or data store is introduced.

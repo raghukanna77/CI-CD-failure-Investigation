@@ -36,9 +36,16 @@ versioning follows [Semantic Versioning](https://semver.org/).
   to user and organisation, suspended installation handling.
 - GitHub user OAuth tokens encrypted at rest (Fernet key derived from
   `SECRET_KEY`) and cleared on session revocation.
-- Unit and integration tests (180 passing with a real test database),
+- GitHub webhook ingestion at `POST /api/v1/webhooks/github`: fail-closed when
+  `GITHUB_WEBHOOK_SECRET` is unset, HMAC-SHA256 verification over raw body in
+  constant time, body cap, strict header/content-type/JSON validation,
+  delivery-ID idempotency, transaction-safe handling, and event handlers for
+  `installation`, `installation_repositories`, `workflow_run`, `workflow_job`
+  and `ping`; unknown events recorded as ignored.
+- Unit and integration tests (228 passing with a real test database),
   including schema constraint, cascade, tenant-isolation, auth, RBAC,
-  GitHub App, HTTP client, crypto and OpenAPI secret-schema tests.
+  GitHub App, webhook signature/ingestion, HTTP client, crypto and OpenAPI
+  secret-schema tests.
 - Docker Compose PostgreSQL 16 service bound to loopback.
 - Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
 - Architecture overview, database design, ADRs, threat model and skill
@@ -57,10 +64,15 @@ versioning follows [Semantic Versioning](https://semver.org/).
   user/organisation-bound single-use state.
 - `cryptography` upgraded to 50.0.2 after `pip-audit` advisories in 46.0.7 and
   49.0.0; `pip-audit` clean; `bandit` clean.
-- **Open:** CSRF token for browser mutations, rate limiting, webhook
-  verification, CI scanning and container images; tracked in
-  `docs/security/THREAT_MODEL.md`.
+- Webhook requests are authenticated with HMAC-SHA256 over the exact raw body
+  and constant-time comparison; missing/wrong signatures return `401`, and the
+  endpoint never logs secrets, signatures or payloads; non-finite JSON numbers
+  are rejected.
+- **Open:** CSRF token for browser mutations, rate limiting, CI scanning and
+  container images; tracked in `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 
-- No webhook ingestion, investigation engine, workers or frontend yet.
+- No log retrieval/storage, investigation engine, workers or frontend yet.
+- Webhook processing is synchronous and does not enqueue investigations until
+  Celery/Redis arrive in Phase 11.

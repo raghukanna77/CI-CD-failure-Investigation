@@ -11,8 +11,8 @@ Last updated: 2026-12-22
 | 2 | Database design, models, migrations, tenant-scoped queries | **Complete** |
 | 3 | Authentication & authorization (OAuth, sessions, RBAC) | **Complete** |
 | 4 | GitHub App integration | **Complete** |
-| 5 | Webhook ingestion | In progress |
-| 6 | Workflow & log retrieval, storage, redaction | Not started |
+| 5 | Webhook ingestion | **Complete** |
+| 6 | Workflow & log retrieval, storage, redaction | In progress |
 | 7 | Log normalization & parsing | Not started |
 | 8 | Failure classification | Not started |
 | 9 | Historical comparison | Not started |
@@ -262,16 +262,95 @@ alembic downgrade -1 / upgrade head / check (test DB) -> reversible, in sync
 - Unlinking does not actively revoke the GitHub-side installation token; the
   cached token expires with GitHub's TTL. Local cache is process-memory only.
 
+## Phase 5 - GitHub webhook ingestion (complete)
+
+### Implemented
+
+- Settings: `GITHUB_WEBHOOK_SECRET` (`SecretStr`), `WEBHOOK_MAX_BODY_BYTES`
+  (default 1,000,000); `webhook_configured` property; production validation
+  requires the webhook secret when the GitHub App is configured.
+- `app/security/webhooks.py`: HMAC-SHA256 over exact raw bytes
+  (`X-Hub-Signature-256`), constant-time comparison, header length cap,
+  malformed/non-ASCII/empty-secret rejection.
+- `app/api/v1/webhooks.py`: `POST /api/v1/webhooks/github`
+  - fails closed with `503 webhook_not_configured` when secret is unset;
+  - enforces `WEBHOOK_MAX_BODY_BYTES` (`413`) in addition to global body limit;
+  - verifies signature before trusting any header/body (`401 invalid_signature`);
+  - validates content type (`415`), delivery/event header formats (`400`), JSON
+    object body (`400`), rejecting `NaN`/`Infinity` and excessive nesting;
+  - no secret, signature or payload logged.
+- `app/schemas/webhooks.py`: strict subset Pydantic models for GitHub payloads
+  (`extra="ignore"`, required fields validated; validation errors report field
+  locations only, never values).
+- `app/services/webhooks.py`:
+  - `webhook_deliveries` insert-first idempotency by unique `delivery_id`;
+    duplicate returns `200 {"status": "duplicate"}` without re-applying;
+  - delivery row and domain changes share one transaction; unexpected errors
+    roll back the delivery row for GitHub retry; malformed payloads recorded
+    `failed` and acknowledged `202`;
+  - `installation` (`created`/`suspend`/`unsuspend`/`deleted`) updates or
+    deletes local installation (cascade); unknown installation ignored;
+  - `installation_repositories` (`added`/`removed`) upserts/deletes repository
+    metadata and preserves `monitoring_enabled`;
+  - `workflow_run` upserts run attempt metadata (status, conclusion, actor,
+    branch, SHA, timestamps, duration);
+  - `workflow_job` upserts jobs and steps, creating a placeholder run if needed;
+  - repository must belong to the payload's installation (cross-installation
+    mismatch ignored); unknown events recorded `ignored`; `ping` recorded
+    `processed`.
+- No migration needed: tables/constraints already existed from Phase 2.
+
+### Tests
+
+- `tests/unit/test_webhook_signature.py` (7): valid, exact-body binding, wrong
+  secret, missing/malformed, non-ASCII, oversized header, empty secret.
+- `tests/integration/test_webhooks.py` (34 test functions / 39 cases with
+  parametrisation): signature/body tampering,
+  fail-closed unconfigured secret, content type/header/JSON validation, NaN
+  rejection, body cap, duplicate idempotency, no secret/signature logging,
+  installation lifecycle events, repository add/update/remove with
+  `monitoring_enabled` preservation, run/job/step ingestion and updates,
+  attempt separation, cross-installation mismatch rejection, malformed payload
+  recording.
+- `tests/unit/test_config.py`: `webhook_configured` and production webhook
+  secret requirement.
+- Full suite: **228 passed** with `TEST_DATABASE_URL` set.
+
+### Verification
+
+```text
+uv run ruff check app tests   -> All checks passed!
+uv run mypy app               -> Success: no issues found in 60 source files
+uv run pytest                 -> 228 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit -> No known vulnerabilities found
+uvx bandit -q -r app          -> no issues
+```
+
+### Not done in Phase 5 (tracked)
+
+- Investigation enqueueing on failed `workflow_run` events waits for
+  Celery/Redis in Phase 11; today run/job metadata is stored synchronously.
+- Webhook handling is synchronous in the request; burst buffering moves to the
+  queue in Phase 11.
+- Rate limiting on the unauthenticated webhook endpoint is **Planned**
+  (Phase 11/15); current bounds are HMAC verification, 1 MB body cap and the
+  unique delivery constraint.
+- Workflow metadata is ingested for all installation repositories; Phase 11
+  will enqueue investigations only for `monitoring_enabled` repositories.
+- Payloads of ignored events are stored verbatim in `webhook_deliveries` until
+  retention jobs exist.
+
 ## Security integration
 
 ### Threat model
 
 `docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register.
-Implemented controls: T02 (login CSRF/state), T03 (session security), T05
-(mass assignment), T08 (secret leakage via logs/errors), T11 (tokens never
-exposed), T12 (health payload disclosure), T16 (SQL injection by construction),
-T22 (installation hijacking); T09 partial (org/repo done); T15/rate limiting
-remains planned (Phase 11/15).
+Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
+(session security), T04 (webhook replay), T05 (mass assignment), T08 (secret
+leakage via logs/errors), T11 (tokens never exposed), T12 (health payload
+disclosure), T16 (SQL injection by construction), T22 (installation
+hijacking); T09 partial (org/repo done); T15 partial (body caps + webhook HMAC;
+rate limiting planned Phase 11/15).
 
 ### Baseline scans
 
@@ -303,7 +382,8 @@ results: 0
 | No backend `Dockerfile` | App runs from uv locally | Phase 17 |
 | No CI workflow | Workflows arrive with Docker/CI phase | Phase 18 |
 | No `import-linter` boundary enforcement | Modules still small | Phase 12+ |
-| No rate limiting | Not publicly exposed | Phase 5/15 |
+| No rate limiting | Not publicly exposed | Phase 11/15 |
+| Webhook processing is synchronous | Acceptable at current volume; queue arrives with Celery | Phase 11 |
 | Installation token cache is per process | One token per worker; acceptable single process | Phase 11/17 |
 | Log storage backend not chosen | Needed only when fetching logs | Phase 6 |
 
@@ -321,16 +401,21 @@ results: 0
 
 ## Next implementation task
 
-**Phase 5 - GitHub webhook ingestion**:
+**Phase 6 - Workflow and log retrieval, storage and redaction**:
 
-1. `GITHUB_WEBHOOK_SECRET` setting (`SecretStr`); unconfigured endpoint fails
-   closed (`503`) rather than accepting unsigned payloads.
-2. `POST /api/v1/webhooks/github`: read raw body with a dedicated size cap;
-   verify `X-Hub-Signature-256` HMAC-SHA256 over raw bytes in constant time;
-   reject missing/invalid signature with `401` (no detail leak).
-3. Delivery idempotency using `webhook_deliveries.delivery_id` (unique);
-   handle duplicate deliveries without reprocessing.
-4. Handle `installation` (created/deleted/suspend/unsuspend) and `installation_repositories` (added/removed) events to keep local installation/repo metadata in sync; handle `workflow_run`/`workflow_job` events by upserting run metadata and enqueueing investigation jobs (queue integration lands in Phase 11, so store/flag pending for now).
-5. Tests: valid/invalid/missing signature, tampered body, replay/duplicate
-   delivery, unknown event ignored, cross-installation payload mapping,
-   suspended installation events, payload size limits, no secret leakage.
+1. Decide and implement the log storage backend (local filesystem abstraction
+   for development, S3-compatible in production); raw logs never in PostgreSQL,
+   only `workflow_logs` metadata with storage key, size, SHA-256, redaction
+   version and expiry.
+2. GitHub App client: fetch workflow runs/jobs/steps for a repository
+   (paginated, bounded), download job logs with bounded size/streaming and
+   retry/rate-limit handling; installation token stays server-side.
+3. Redaction module: redact known secret formats (GitHub tokens, AWS keys,
+   Slack tokens, private-key blocks, `Authorization:` headers, `*_PASSWORD=`),
+   strip ANSI/control sequences, record `redaction_version`; redact before
+   storage; document pattern-based limitations.
+4. API endpoints (tenant-scoped RBAC) to list workflow runs/jobs and fetch
+   stored/redacted log metadata/content with size caps and no raw storage keys.
+5. Tests: redaction fixtures with secret shapes, ANSI stripping, oversized log
+   rejection, storage abstraction, cross-tenant 404s, GitHub client pagination
+   and errors. Update threat model T06/T10/T13/T14 and progress docs.

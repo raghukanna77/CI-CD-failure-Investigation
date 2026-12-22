@@ -80,3 +80,43 @@ def test_frontend_url_must_be_http() -> None:
 def test_github_api_base_url_requires_https_or_loopback() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, database_url=VALID_URL, github_api_base_url="http://evil.example")
+
+
+def test_webhook_configured_reflects_secret() -> None:
+    assert Settings(_env_file=None, database_url=VALID_URL).webhook_configured is False
+    assert (
+        Settings(
+            _env_file=None, database_url=VALID_URL, github_webhook_secret=""
+        ).webhook_configured
+        is False
+    )
+    assert (
+        Settings(
+            _env_file=None, database_url=VALID_URL, github_webhook_secret="webhook-secret"
+        ).webhook_configured
+        is True
+    )
+
+
+def test_production_github_app_requires_webhook_secret() -> None:
+    key = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            database_url=VALID_URL,
+            secret_key="x" * 32,
+            github_app_id=123,
+            github_app_private_key=key,
+        )
+
+    settings = Settings(
+        _env_file=None,
+        environment="production",
+        database_url=VALID_URL,
+        secret_key="x" * 32,
+        github_app_id=123,
+        github_app_private_key=key,
+        github_webhook_secret="webhook-secret",
+    )
+    assert settings.webhook_configured is True

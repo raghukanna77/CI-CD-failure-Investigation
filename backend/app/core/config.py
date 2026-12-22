@@ -91,6 +91,10 @@ class Settings(BaseSettings):
     github_install_state_cookie_name: str = "cifi_install_state"
     github_install_state_ttl_seconds: int = Field(default=600, ge=60, le=3600)
 
+    # GitHub webhooks. The endpoint fails closed (503) when the secret is unset.
+    github_webhook_secret: SecretStr | None = None
+    webhook_max_body_bytes: int = Field(default=1_000_000, ge=1024, le=10_000_000)
+
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
@@ -130,6 +134,10 @@ class Settings(BaseSettings):
     @property
     def github_app_configured(self) -> bool:
         return self.github_app_id is not None and self.github_private_key_pem is not None
+
+    @property
+    def webhook_configured(self) -> bool:
+        return bool(self.github_webhook_secret and self.github_webhook_secret.get_secret_value())
 
     @property
     def github_private_key_pem(self) -> str | None:
@@ -201,6 +209,10 @@ class Settings(BaseSettings):
             ("https://", "http://127.0.0.1", "http://localhost")
         ):
             raise ValueError("GITHUB_API_BASE_URL must use HTTPS (or loopback for tests)")
+        if self.is_production and self.github_app_configured and not self.webhook_configured:
+            raise ValueError(
+                "GITHUB_WEBHOOK_SECRET is required when the GitHub App is configured in production"
+            )
         return self
 
 

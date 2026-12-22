@@ -67,6 +67,28 @@ class UpstreamRateLimitError(ServiceUnavailableError):
     message = "The upstream service rate limit was reached. Try again later."
 
 
+class InvalidSignatureError(UnauthenticatedError):
+    code = "invalid_signature"
+    message = "Webhook signature verification failed."
+
+
+class UnsupportedMediaTypeError(AppError):
+    status_code = 415
+    code = "unsupported_media_type"
+    message = "The request media type is not supported."
+
+
+class PayloadTooLargeError(AppError):
+    status_code = 413
+    code = "payload_too_large"
+    message = "The request body is too large."
+
+
+class WebhookNotConfiguredError(ServiceUnavailableError):
+    code = "webhook_not_configured"
+    message = "The GitHub webhook secret is not configured on this server."
+
+
 class OAuthNotConfiguredError(ServiceUnavailableError):
     code = "oauth_not_configured"
     message = "GitHub OAuth is not configured on this server."

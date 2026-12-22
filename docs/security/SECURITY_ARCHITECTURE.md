@@ -1,9 +1,9 @@
 # Security architecture
 
-- **Version:** 1.0
+- **Version:** 1.1
 - **Date:** 2026-12-22
-- **Scope:** controls implemented in the backend through Phase 4
-  (GitHub App integration). Planned controls are labelled **Planned**.
+- **Scope:** controls implemented in the backend through Phase 5
+  (GitHub webhook ingestion). Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -45,7 +45,7 @@ Properties:
 | Session fixation | Existing session revoked on new login; new token issued |
 | Session expiry | `expires_at` (default 8 h, configurable `SESSION_TTL_SECONDS`) |
 | Revocation | `POST /api/v1/auth/logout` sets `revoked_at` and clears cookie; lookup rejects revoked/expired rows |
-| GitHub token handling | Access token used once to read profile, never stored or logged; repository access comes from GitHub App installations (Phase 4) |
+| GitHub token handling | Access token used for profile and installation-ownership checks; stored encrypted at rest in the session row (Fernet, key derived from `SECRET_KEY`) and cleared on logout; never logged |
 | Unconfigured OAuth | Endpoints return `503 oauth_not_configured`; no insecure fallback |
 | Error handling | GitHub failures map to `502 upstream_error` without echoing upstream bodies or tokens |
 
@@ -176,6 +176,66 @@ All organisation-scoped routes use `require_organization_role`; non-members get
 - `tests/unit/test_crypto.py`: encryption round-trip, wrong key and tamper
   detection.
 
+## 2.2 GitHub webhook ingestion (implemented — Phase 5)
+
+`POST /api/v1/webhooks/github` receives GitHub App webhook deliveries. The
+endpoint is unauthenticated by session; GitHub authenticates each request with
+an HMAC-SHA256 signature.
+
+### Request pipeline
+
+1. **Fail closed:** if `GITHUB_WEBHOOK_SECRET` is unset or empty, return
+   `503 webhook_not_configured`. Unsigned payloads are never accepted.
+2. **Body limit:** reject `Content-Length` or actual raw body above
+   `WEBHOOK_MAX_BODY_BYTES` (default 1,000,000) with `413 payload_too_large`.
+   The global request-body middleware also applies.
+3. **Signature:** compute HMAC-SHA256 over the exact raw bytes and compare
+   `X-Hub-Signature-256` in constant time (`hmac.compare_digest`) with a header
+   length cap. Missing/malformed/wrong signatures return `401
+   invalid_signature` without detail.
+4. **Metadata:** require `Content-Type: application/json` (`415`), a valid
+   `X-GitHub-Delivery` and `X-GitHub-Event` (`400`), and a JSON object body
+   (`400`). Non-finite JSON numbers (`NaN`/`Infinity`) and excessive nesting
+   are rejected.
+5. **Idempotency and handling:** insert the `webhook_deliveries` row keyed by
+   unique `delivery_id`; a duplicate returns `200 {"status": "duplicate"}`
+   without re-applying the payload. Handling and the delivery row share one
+   transaction. Invalid payloads are recorded `failed` and acknowledged with
+   `202`; unexpected errors roll back (including the delivery row) so GitHub's
+   retry can process the delivery again.
+6. **Response:** `202 {"status": "processed" | "ignored" | "failed"}`.
+
+No signature, secret or raw payload is logged. Payload validation errors report
+only field locations, never values.
+
+### Events handled
+
+| Event | Action | Effect |
+|---|---|---|
+| `ping` | any | Acknowledged and recorded |
+| `installation` | `created`, `suspend`, `unsuspend`, `deleted` | Update account metadata/suspension, or delete the local installation (cascades repositories and runs) for known installations |
+| `installation_repositories` | `added`, `removed` | Upsert or delete repositories for a known installation; `monitoring_enabled` is preserved |
+| `workflow_run` | any | Upsert run metadata by `(repository, github_run_id, run_attempt)`, including status, conclusion, timestamps and duration |
+| `workflow_job` | any | Upsert job and steps; creates a placeholder run if `workflow_run` has not arrived yet |
+| anything else | any | Recorded as `ignored` |
+
+Repository lookups require the payload's repository to belong to the payload's
+installation, so a signed payload cannot map a repository into another tenant's
+installation. Events for unknown installations or repositories are ignored.
+Investigation enqueueing is **Planned** for Phase 11 (Celery/Redis); today the
+endpoint stores run/job metadata synchronously.
+
+### Tests
+
+- `tests/unit/test_webhook_signature.py`: valid/tampered/wrong-secret/missing/
+  malformed/oversized/non-ASCII signature headers, empty secret.
+- `tests/integration/test_webhooks.py`: fail-closed unconfigured secret,
+  signature and body tampering, content-type/header/JSON validation, body cap,
+  duplicate delivery idempotency, no secret/signature logging, installation
+  suspend/unsuspend/created/deleted, repository add/update/remove preserving
+  `monitoring_enabled`, run/job/step ingestion and updates, attempt separation,
+  cross-installation mismatch rejection, malformed payload recording.
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |
@@ -188,7 +248,7 @@ All organisation-scoped routes use `require_organization_role`; non-members get
 | Body limit | `MAX_REQUEST_BODY_BYTES` (default 1 MB); checks `Content-Length` and counts chunked bytes; returns `413` envelope |
 | Docs exposure | `/docs`, `/redoc`, `/openapi.json` disabled by default in production; `DOCS_ENABLED` overrides |
 | Error responses | Uniform envelope; validation errors stripped to location/message/type; unexpected exceptions return generic 500 and are logged server-side |
-| Secrets | `DATABASE_URL`, `GITHUB_OAUTH_CLIENT_SECRET`, `SECRET_KEY`, `GITHUB_APP_PRIVATE_KEY` are `SecretStr`; settings validation uses `hide_input_in_errors=True`; `SECRET_KEY` (>= 32 chars) is required in production and whenever OAuth is configured |
+| Secrets | `DATABASE_URL`, `GITHUB_OAUTH_CLIENT_SECRET`, `SECRET_KEY`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` are `SecretStr`; settings validation uses `hide_input_in_errors=True`; `SECRET_KEY` (>= 32 chars) is required in production and whenever OAuth is configured; `GITHUB_WEBHOOK_SECRET` is required in production when the GitHub App is configured |
 
 ## 4. Database security (implemented)
 
@@ -207,7 +267,6 @@ All organisation-scoped routes use `require_organization_role`; non-members get
 |---|---|---|
 | CSRF | Per-session CSRF token for browser mutations | 12 |
 | Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 11/15 |
-| Webhooks | HMAC-SHA256 verification over raw body, constant-time compare, delivery dedupe | 5 |
 | Logs | Secret redaction before storage, ANSI stripping, size caps, safe archive handling | 6/7 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |

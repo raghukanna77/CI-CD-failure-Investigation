@@ -121,6 +121,7 @@ def api_settings() -> Settings:
         github_app_slug="ci-failure-investigator",
         github_app_private_key=TEST_GITHUB_APP_PRIVATE_KEY,
         github_api_base_url="https://api.github.com",
+        github_webhook_secret="test-webhook-secret",
         log_level="INFO",
     )
 
