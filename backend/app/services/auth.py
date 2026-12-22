@@ -23,6 +23,7 @@ from app.models.session import UserSession
 from app.models.user import User
 from app.repositories import sessions as session_repo
 from app.repositories.users import get_user_by_github_id
+from app.security.crypto import encrypt_secret
 from app.security.tokens import generate_token, hash_token, tokens_match
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ def complete_oauth_login(
         raise BadRequestError("Invalid OAuth state.")
 
     now = _utcnow()
-    if not session_repo.consume_oauth_state(db, hash_token(state), now=now):
+    if session_repo.consume_oauth_state(db, hash_token(state), now=now) is None:
         db.rollback()
         raise BadRequestError("OAuth state is expired or already used.")
 
@@ -86,6 +87,7 @@ def complete_oauth_login(
         now=now,
         ip_address=ip_address,
         user_agent=user_agent,
+        github_access_token=access_token,
     )
     db.commit()
     logger.info("User signed in (user_id=%s)", user.id)
@@ -165,8 +167,14 @@ def _issue_session(
     now: datetime,
     ip_address: str | None,
     user_agent: str | None,
+    github_access_token: str | None = None,
 ) -> str:
     raw_token = generate_token()
+    encrypted_token = (
+        encrypt_secret(github_access_token, secret_key=settings.secret_key_value)
+        if github_access_token
+        else None
+    )
     session_repo.add_session(
         db,
         user_id=user_id,
@@ -174,6 +182,7 @@ def _issue_session(
         expires_at=now + timedelta(seconds=settings.session_ttl_seconds),
         ip_address=ip_address,
         user_agent=user_agent,
+        github_access_token_encrypted=encrypted_token,
     )
     return raw_token
 

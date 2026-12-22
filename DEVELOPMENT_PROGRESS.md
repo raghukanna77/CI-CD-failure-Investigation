@@ -10,8 +10,8 @@ Last updated: 2026-12-22
 | 1 | Backend foundation (config, DB, Alembic, health, tests) | **Complete** |
 | 2 | Database design, models, migrations, tenant-scoped queries | **Complete** |
 | 3 | Authentication & authorization (OAuth, sessions, RBAC) | **Complete** |
-| 4 | GitHub App integration | In progress |
-| 5 | Webhook ingestion | Not started |
+| 4 | GitHub App integration | **Complete** |
+| 5 | Webhook ingestion | In progress |
 | 6 | Workflow & log retrieval, storage, redaction | Not started |
 | 7 | Log normalization & parsing | Not started |
 | 8 | Failure classification | Not started |
@@ -200,14 +200,78 @@ uvx bandit -r app             -> no issues
 - Real GitHub OAuth credentials not configured locally; flow verified with a
   fake client. Setup documented in `docs/security/SECURITY_ARCHITECTURE.md`.
 
+## Phase 4 - GitHub App integration (complete)
+
+### Implemented
+
+- Settings for GitHub App (`GITHUB_APP_ID`, `GITHUB_APP_SLUG`,
+  `GITHUB_APP_PRIVATE_KEY` or `GITHUB_APP_PRIVATE_KEY_PATH`, API base URL,
+  retries, timeout, token refresh margin, install state TTL) and `SECRET_KEY`
+  (required >= 32 chars when OAuth is configured or in production).
+- `app/security/crypto.py`: Fernet encryption (key derived from `SECRET_KEY`
+  via SHA-256) used to store the GitHub user OAuth token encrypted in
+  `user_sessions`; cleared on session revocation. Migration
+  `d72dbc5f7c30_add_github_app_linking_columns.py` adds the encrypted token
+  column and user/organisation binding on `oauth_states`.
+- `app/integrations/github_app.py`: RS256 App JWT (9 min), installation token
+  minting with in-process cache and refresh margin, bounded retries with
+  exponential backoff, fail-fast on long rate-limit waits, paginated
+  installation repositories, user installation listing, JSON/error mapping.
+- `app/services/github_app.py`: start install flow (single-use state bound to
+  user + organisation), callback validation, GitHub ownership verification via
+  `GET /user/installations`, installation/repository upsert, removal of
+  deselected repositories, suspended installation handling, unlink.
+- Endpoints:
+  - `POST /api/v1/organizations/{org}/github/installations/start` (admin)
+  - `GET /api/v1/organizations/{org}/github/installations` (viewer)
+  - `POST /api/v1/organizations/{org}/github/installations/{id}/sync` (admin)
+  - `DELETE /api/v1/organizations/{org}/github/installations/{id}` (owner)
+  - `GET /api/v1/github/install/callback` (authenticated session + state cookie)
+- Responses never include tokens or private keys; OpenAPI scan test enforces
+  it. `httpx` moved to runtime dependencies; `cryptography` upgraded to 50.0.2
+  after `pip-audit` flagged advisories in 46.0.7 and 49.0.0.
+
+### Tests
+
+- `test_github_app.py` (28 integration tests): RBAC, cross-tenant 404s, state
+  binding/replay/expiry, ownership check, duplicate-link 409, suspended
+  installations, sync preserves `monitoring_enabled`, deselected repo removal,
+  unlink cascade, no token leakage.
+- `test_github_app_client.py` (14), `test_github_oauth_client.py` (9),
+  `test_crypto.py` (5), `test_openapi_safety.py` (3), config tests (4 new).
+- Full suite: **180 passed** with `TEST_DATABASE_URL` set.
+
+### Verification
+
+```text
+uv run ruff check app tests   -> All checks passed!
+uv run mypy app               -> Success: no issues found in 56 source files
+uv run pytest                 -> 180 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit -> No known vulnerabilities found
+uvx bandit -r app             -> No issues identified
+alembic downgrade -1 / upgrade head / check (test DB) -> reversible, in sync
+```
+
+### Not done in Phase 4 (tracked)
+
+- Real GitHub App credentials are not configured locally; the flow is verified
+  with fakes and mocked HTTP transports. Setup is documented in `.env.example`
+  and `docs/security/SECURITY_ARCHITECTURE.md`.
+- Webhook events (installation created/deleted, repository changes) arrive in
+  Phase 5; today sync is pull-based.
+- Unlinking does not actively revoke the GitHub-side installation token; the
+  cached token expires with GitHub's TTL. Local cache is process-memory only.
+
 ## Security integration
 
 ### Threat model
 
-`docs/security/THREAT_MODEL.md`: 20 threats, 9 trust boundaries, risk register.
-Implemented controls: T08 (secret leakage via logs/errors), T12 (health payload
-disclosure), T16 (SQL injection by construction); T15/rate limiting remains
-planned (Phase 5/11).
+`docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register.
+Implemented controls: T02 (login CSRF/state), T03 (session security), T05
+(mass assignment), T08 (secret leakage via logs/errors), T11 (tokens never
+exposed), T12 (health payload disclosure), T16 (SQL injection by construction),
+T22 (installation hijacking); T09 partial (org/repo done); T15/rate limiting
+remains planned (Phase 11/15).
 
 ### Baseline scans
 
@@ -240,15 +304,16 @@ results: 0
 | No CI workflow | Workflows arrive with Docker/CI phase | Phase 18 |
 | No `import-linter` boundary enforcement | Modules still small | Phase 12+ |
 | No rate limiting | Not publicly exposed | Phase 5/15 |
-| No auth yet | No business data exposed | Phase 3 (next) |
+| Installation token cache is per process | One token per worker; acceptable single process | Phase 11/17 |
 | Log storage backend not chosen | Needed only when fetching logs | Phase 6 |
 
 ## Outstanding decisions
 
 1. **Log storage backend** - local filesystem for development, S3-compatible in
    production (Phase 6).
-2. **Session/auth strategy** - server-side sessions preferred (revocable);
-   GitHub tokens never in browser storage (Phase 3).
+2. **Session/auth strategy** - **decided**: server-side opaque sessions
+   (revocable, hashed at rest) + GitHub OAuth; GitHub user tokens encrypted at
+   rest, never in browser storage.
 3. **Celery topology** - one queue vs queues per task class (Phase 11).
 4. **LLM provider adapter** - optional; deterministic engine authoritative
    (Phase 10+).
@@ -256,16 +321,16 @@ results: 0
 
 ## Next implementation task
 
-**Phase 4 - GitHub App integration**:
+**Phase 5 - GitHub webhook ingestion**:
 
-1. Settings for GitHub App id, private key path/secret, slug, webhook secret
-   placeholder; private key never logged or returned.
-2. App JWT generation (RS256, short expiry) and installation access token
-   minting/caching with expiry; injectable HTTP client for tests.
-3. Endpoints to start installation (`GET /api/v1/github/install`), handle the
-   setup callback, list installation repositories with pagination, sync
-   metadata, toggle repository selection, handle suspended/revoked
-   installations.
-4. Rate-limit handling and bounded retries with backoff.
-5. Tests with mocked GitHub API responses; OpenAPI scan proving no token or key
-   fields are exposed.
+1. `GITHUB_WEBHOOK_SECRET` setting (`SecretStr`); unconfigured endpoint fails
+   closed (`503`) rather than accepting unsigned payloads.
+2. `POST /api/v1/webhooks/github`: read raw body with a dedicated size cap;
+   verify `X-Hub-Signature-256` HMAC-SHA256 over raw bytes in constant time;
+   reject missing/invalid signature with `401` (no detail leak).
+3. Delivery idempotency using `webhook_deliveries.delivery_id` (unique);
+   handle duplicate deliveries without reprocessing.
+4. Handle `installation` (created/deleted/suspend/unsuspend) and `installation_repositories` (added/removed) events to keep local installation/repo metadata in sync; handle `workflow_run`/`workflow_job` events by upserting run metadata and enqueueing investigation jobs (queue integration lands in Phase 11, so store/flag pending for now).
+5. Tests: valid/invalid/missing signature, tampered body, replay/duplicate
+   delivery, unknown event ignored, cross-installation payload mapping,
+   suspended installation events, payload size limits, no secret leakage.

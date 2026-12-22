@@ -62,9 +62,19 @@ class ServiceUnavailableError(AppError):
     message = "A required dependency is currently unavailable."
 
 
+class UpstreamRateLimitError(ServiceUnavailableError):
+    code = "upstream_rate_limited"
+    message = "The upstream service rate limit was reached. Try again later."
+
+
 class OAuthNotConfiguredError(ServiceUnavailableError):
     code = "oauth_not_configured"
     message = "GitHub OAuth is not configured on this server."
+
+
+class GitHubAppNotConfiguredError(ServiceUnavailableError):
+    code = "github_app_not_configured"
+    message = "The GitHub App is not configured on this server."
 
 
 class DatabaseUnavailableError(ServiceUnavailableError):

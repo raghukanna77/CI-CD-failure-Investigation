@@ -11,12 +11,14 @@ dependencies = [
     "sqlalchemy>=2.0.36,<2.1",
     "alembic>=1.14,<2.0",
     "psycopg[binary]>=3.2,<4.0",
+    "pyjwt[crypto]>=2.9,<3.0",
+    "cryptography>=50,<51",
+    "httpx>=0.28,<1.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.0.3,<10.0",
-    "httpx>=0.28,<1.0",
     "pytest-cov>=6.0,<7.0",
     "ruff>=0.9,<1.0",
     "mypy>=1.14,<2.0",

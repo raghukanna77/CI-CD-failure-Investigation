@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.0
+- **Version:** 1.1
 - **Date:** 2026-12-22
-- **Scope:** `ci-failure-investigator` repository, Phase 1 implementation and the
-  planned Phase 2-12 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 4
+  and the planned Phase 5-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,32 +11,36 @@
 
 ## 1. System model
 
-### Implemented today (Phase 1)
+### Implemented today (through Phase 4)
 
 ```
-Developer ──HTTP──> FastAPI (uvicorn)  ──TCP 5432──> PostgreSQL 16 (Docker)
-                         │
-                         └── /health, /health/ready, /docs, /openapi.json
+Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
+                               │
+                               ├── /health, /health/ready
+                               ├── /api/v1/auth/*        (GitHub OAuth, sessions)
+                               ├── /api/v1/organizations/*, /api/v1/repositories/*
+                               └── /api/v1/github/*, /api/v1/organizations/*/github/*
+                                        │
+                                        └──HTTPS──> GitHub REST API (App JWT / installation token)
 ```
 
-- One backend process. No authentication, no business endpoints, no persisted
-  business data.
+- One backend process, modular monolith. GitHub OAuth login with server-side
+  sessions; organisation-scoped RBAC; GitHub App installation linking and
+  repository metadata sync.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
   (`docker-compose.yml`).
 - Configuration comes from environment variables / `.env`
-  (`backend/app/core/config.py`).
+  (`backend/app/core/config.py`); secrets use `SecretStr`.
 - Tests: `backend/tests/`.
 
 ### Planned (not built)
 
-- React frontend (Phase 2).
-- User authentication via GitHub OAuth (Phase 4).
-- GitHub App installation tokens and repository sync (Phase 4).
+- React frontend (Phase 12).
 - GitHub webhook receiver (Phase 5).
-- Log retrieval, sanitisation and storage (Phase 6).
-- Investigation engine, evidence graph, optional LLM adapter (Phase 7).
-- Celery + Redis workers (Phase 9).
-- Application containers (Phase 11).
+- Log retrieval, sanitisation and storage (Phase 6-7).
+- Investigation engine, evidence graph, optional LLM adapter (Phase 8-10).
+- Celery + Redis workers (Phase 11).
+- Application containers (Phase 17).
 
 Threats below cover both what exists and what is about to be built, because
 security decisions made in Phase 3-6 are expensive to reverse.
@@ -45,9 +49,10 @@ security decisions made in Phase 3-6 are expensive to reverse.
 
 | ID | Asset | Where it lives | Sensitivity | Notes |
 |---|---|---|---|---|
-| A1 | GitHub App private key | secret manager / env (planned) | Critical | Can mint installation tokens for every installed repo |
-| A2 | GitHub installation access tokens | memory / short-lived cache | Critical | Repository read access; must never reach the browser |
-| A3 | User sessions | signed cookie or server-side session (planned) | High | Account takeover if stolen |
+| A1 | GitHub App private key | env var `GITHUB_APP_PRIVATE_KEY` or mounted file (`SecretStr`, never logged) | Critical | Can mint installation tokens for every installed repo |
+| A2 | GitHub installation access tokens | process memory only (in-memory cache, GitHub TTL) | Critical | Repository read access; must never reach the browser |
+| A3 | User sessions | opaque token in cookie; SHA-256 hash in `user_sessions` | High | Account takeover if stolen; row also holds the encrypted GitHub user token |
+| A3b | GitHub user OAuth token | Fernet-encrypted in `user_sessions`, cleared on revoke | High | Used only to verify installation access |
 | A4 | Repository metadata | PostgreSQL | Medium | Private repo names and visibility are sensitive |
 | A5 | Workflow run / job metadata | PostgreSQL | Medium | Reveals branch names, commit SHAs, internal workflow structure |
 | A6 | CI logs and artifacts | object storage + redacted excerpts in DB | High | Frequently contain accidental secrets, internal URLs, customer data |
@@ -63,11 +68,11 @@ security decisions made in Phase 3-6 are expensive to reverse.
 | ID | Boundary | Protocol / auth today | Status |
 |---|---|---|---|
 | B1 | Browser → frontend | HTTPS (planned) | Not built |
-| B2 | Frontend → backend API | HTTPS + session cookie (planned) | No auth exists |
+| B2 | Frontend → backend API | HTTPS + session cookie (SameSite=Lax) | Partial (CSRF token planned; frontend not built) |
 | B3 | Backend → PostgreSQL | TCP + password; `SecretStr`; loopback-only locally | Partial (no TLS locally, single DB role) |
 | B4 | Backend → Redis | TCP + password (planned) | Not built |
 | B5 | Backend → Celery workers | Redis broker (planned) | Not built |
-| B6 | Backend → GitHub API | HTTPS + App JWT / installation token (planned) | Not built |
+| B6 | Backend → GitHub API | HTTPS + App JWT (RS256, 9 min) / cached installation token | Implemented |
 | B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 (planned) | Not built |
 | B8 | GitHub logs → parser | Untrusted bytes (planned) | Not built |
 | B9 | Containers → host | Docker isolation | Partial (Postgres only; no app image yet) |
@@ -253,7 +258,34 @@ Planned / Accepted.
   into Pydantic response schemas; a test asserts no token field appears in any
   API schema.
 - **Verification test:** OpenAPI schema scan + response assertions.
-- **Status:** **Planned — Phase 4.**
+- **Status:** **Implemented — Phase 4.** `GithubInstallationOut` /
+  `RepositoryOut` expose no token fields; installation tokens stay in the
+  process-memory cache of `GitHubAppClient`; tests in
+  `backend/tests/unit/test_openapi_safety.py` (schema scan) and
+  `test_github_app.py` (response bodies contain no `ghs_`/`gho_` token).
+
+### T22 — Installation hijacking (Spoofing) — High
+
+- **Component:** `POST /api/v1/organizations/{id}/github/installations/start`,
+  `GET /api/v1/github/install/callback`.
+- **Scenario:** installation ids are sequential integers; a signed-in user
+  submits someone else's `installation_id` on the callback and attaches that
+  organisation's repositories to their own tenant.
+- **Mitigation (implemented):**
+  1. Install flow starts with a random single-use state row bound to the
+     acting `user_id` and `organization_id`, plus an `HttpOnly`/`SameSite=Lax`
+     state cookie scoped to `/api/v1/github`; state is compared in constant
+     time and consumed atomically.
+  2. Before linking, the callback calls GitHub `GET /user/installations` with
+     the signed-in user's OAuth token and rejects (`403`) installations the
+     user cannot see.
+  3. An installation already linked to another organisation returns `409`.
+  4. Starting an install requires the `admin` role; unlinking requires `owner`.
+- **Verification tests:** `test_callback_rejects_installation_user_cannot_access`,
+  `test_callback_rejects_installation_linked_to_another_organization`,
+  state mismatch/replay/expiry tests in `test_github_app.py`.
+- **Residual risk:** relies on the stored GitHub OAuth token still being valid;
+  revoked tokens fail closed with `403`. Tokens are cleared on logout.
 
 ### T12 — Excessive information in health/docs (Information disclosure) — Low
 
@@ -395,24 +427,27 @@ Planned / Accepted.
    Local development is plain HTTP on loopback.
 2. The PostgreSQL container is reachable only from the host loopback and the
    Docker network, never from the internet.
-3. The GitHub App private key will be injected by the platform secret store, not
-   committed or baked into an image.
+3. The GitHub App private key is injected via environment variable or mounted
+   file (`SecretStr`), never committed or baked into an image.
 4. Logs are untrusted input and are never executed.
 5. The deterministic diagnosis engine remains authoritative even when an LLM is
    configured.
+6. `SECRET_KEY` (>= 32 chars) is required when OAuth is configured or
+   `ENVIRONMENT=production`; it encrypts stored GitHub user tokens at rest.
 
 ## 7. Known limitations (accepted for now)
 
 | Limitation | Impact | Revisit |
 |---|---|---|
-| No authentication/authorization | Anything added before Phase 4 must not expose data | Phase 4 |
-| No rate limiting or body-size cap | Local/dev only; do not expose publicly | Phase 5/9 |
-| No security headers / CORS policy | No frontend yet; default FastAPI behaviour | Phase 2 |
-| `/docs` enabled in every environment | Reconnaissance aid in production | Phase 10 |
-| No TLS to PostgreSQL locally | Loopback only | Phase 11 |
+| CSRF token for browser mutations | `SameSite=Lax` only; cross-site POSTs blocked by modern browsers | Phase 12 |
+| No rate limiting on API/auth/GitHub endpoints | Do not expose publicly until implemented | Phase 11/15 |
+| GitHub webhooks not implemented yet | Run data is not ingested; installation sync is pull-only | Phase 5 |
+| Installation tokens cached per process | Multi-worker deployments mint one token per worker; unlink removes local rows but GitHub token expires on its TTL | Phase 11/17 |
+| Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
+| No TLS to PostgreSQL locally | Loopback only | Phase 17 |
 | Secret detection is pattern-based | Will miss unknown formats | Phase 6, documented |
-| No audit trail for investigations | No investigations exist yet | Phase 3/7 |
-| `pytest` advisory (dev-only) | Test runner compromise surface | Immediate fix proposed |
+| No audit trail for investigations | No investigations exist yet | Phase 5/7 |
+| `pytest` Starlette/httpx deprecation warning | Test tooling only, no runtime impact | Upstream `httpx2` support |
 
 ## 8. Risk register (summary)
 
@@ -422,10 +457,11 @@ Planned / Accepted.
 | T01 | Forged webhook | High | Planned | 5 |
 | T02 | Login CSRF | High | **Implemented** | 3 |
 | T03 | Session theft | High | **Implemented** | 3 |
+| T22 | Installation hijacking | High | **Implemented** | 4 |
 | T21 | CSRF on cookie mutations | Medium | Partial (SameSite=Lax) | 12 |
 | T08 | Secret leakage via logs/errors | High | **Implemented** | 1 |
 | T10 | Secrets in CI logs | High | Planned | 6 |
-| T11 | Token exposed to browser | High | Planned | 4 |
+| T11 | Token exposed to browser | High | **Implemented** | 4 |
 | T13 | Unbounded log processing | High | Planned | 6/9 |
 | T14 | Archive bomb / zip slip | High | Planned | 6 |
 | T17 | Supply-chain compromise | High | Partial | 2/10 |

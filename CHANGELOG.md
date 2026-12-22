@@ -29,8 +29,16 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - Organisation membership RBAC (`viewer`/`developer`/`admin`/`owner`) with
   tenant-scoped organisation, member and repository endpoints; cross-tenant
   lookups return 404 and request schemas forbid mass assignment.
-- Unit and integration tests (116 passing with a real test database),
-  including schema constraint, cascade, tenant-isolation, auth and RBAC tests.
+- GitHub App integration: RS256 App JWT, cached short-lived installation
+  tokens, bounded retries with backoff, fail-fast rate-limit handling,
+  paginated repository sync, installation start/callback/sync/unlink endpoints,
+  ownership verification via GitHub user installations, single-use state bound
+  to user and organisation, suspended installation handling.
+- GitHub user OAuth tokens encrypted at rest (Fernet key derived from
+  `SECRET_KEY`) and cleared on session revocation.
+- Unit and integration tests (180 passing with a real test database),
+  including schema constraint, cascade, tenant-isolation, auth, RBAC,
+  GitHub App, HTTP client, crypto and OpenAPI secret-schema tests.
 - Docker Compose PostgreSQL 16 service bound to loopback.
 - Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
 - Architecture overview, database design, ADRs, threat model and skill
@@ -44,10 +52,15 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - `pytest` upgraded to 9.2.0 (fixes `PYSEC-2026-1845`); `pip-audit` clean.
 - Server-side sessions with SHA-256-hashed tokens, `HttpOnly`/`SameSite=Lax`
   cookies, expiry and revocation; OAuth state CSRF protection.
-- **Open:** CSRF token for browser mutations, rate limiting, CI scanning and
-  container images; tracked in `docs/security/THREAT_MODEL.md`.
+- GitHub App private key and tokens never exposed in responses or logs;
+  installation hijacking prevented by user-access verification and
+  user/organisation-bound single-use state.
+- `cryptography` upgraded to 50.0.2 after `pip-audit` advisories in 46.0.7 and
+  49.0.0; `pip-audit` clean; `bandit` clean.
+- **Open:** CSRF token for browser mutations, rate limiting, webhook
+  verification, CI scanning and container images; tracked in
+  `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 
-- No GitHub integration, investigation engine, workers or frontend yet.
-- No commits or remote repository configured at the time of writing.
+- No webhook ingestion, investigation engine, workers or frontend yet.

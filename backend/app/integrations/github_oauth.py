@@ -75,9 +75,11 @@ class GitHubOAuthClient:
             data=data,
             headers={"Accept": "application/json"},
         )
-        payload = response.json()
+        if response.status_code != 200:
+            raise UpstreamServiceError("GitHub rejected the authorization code.")
+        payload = self._parse_json(response)
         token = payload.get("access_token") if isinstance(payload, dict) else None
-        if response.status_code != 200 or not isinstance(token, str) or not token:
+        if not isinstance(token, str) or not token:
             raise UpstreamServiceError("GitHub rejected the authorization code.")
         return token
 
@@ -90,8 +92,12 @@ class GitHubOAuthClient:
         response = self._request("GET", USER_URL, headers=headers)
         if response.status_code != 200:
             raise UpstreamServiceError("GitHub user profile could not be retrieved.")
-        data = response.json()
-        if not isinstance(data, dict) or not isinstance(data.get("id"), int):
+        data = self._parse_json(response)
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("id"), int)
+            or not isinstance(data.get("login"), str)
+        ):
             raise UpstreamServiceError("GitHub returned an unexpected profile payload.")
 
         email = data.get("email")
@@ -113,7 +119,7 @@ class GitHubOAuthClient:
             return None
         if response.status_code != 200:
             return None
-        emails = response.json()
+        emails = self._parse_json(response)
         if not isinstance(emails, list):
             return None
         for entry in emails:
@@ -121,6 +127,13 @@ class GitHubOAuthClient:
                 value = entry.get("email")
                 return value if isinstance(value, str) else None
         return None
+
+    @staticmethod
+    def _parse_json(response: httpx.Response) -> object:
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise UpstreamServiceError("GitHub returned a non-JSON response.") from exc
 
     def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
         try:

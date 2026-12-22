@@ -11,6 +11,8 @@ import os
 from collections.abc import Iterator
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -27,9 +29,22 @@ from sqlalchemy import text  # noqa: E402
 from app.core.config import Settings  # noqa: E402
 from app.core.dependencies import get_db  # noqa: E402
 from app.main import create_app  # noqa: E402
-from tests.fakes import FakeGitHubOAuthClient  # noqa: E402
+from tests.fakes import FakeGitHubAppClient, FakeGitHubOAuthClient  # noqa: E402
 
 TEST_PASSWORD = "test-password"
+
+
+def _generate_test_private_key() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    return pem.decode("ascii")
+
+
+TEST_GITHUB_APP_PRIVATE_KEY = _generate_test_private_key()
 
 
 @pytest.fixture
@@ -101,6 +116,11 @@ def api_settings() -> Settings:
         github_oauth_client_secret="test-client-secret",
         github_oauth_redirect_uri="http://testserver/api/v1/auth/github/callback",
         frontend_url="http://localhost:5173",
+        secret_key="test-secret-key-for-encryption-only-not-production",
+        github_app_id=123456,
+        github_app_slug="ci-failure-investigator",
+        github_app_private_key=TEST_GITHUB_APP_PRIVATE_KEY,
+        github_api_base_url="https://api.github.com",
         log_level="INFO",
     )
 
@@ -111,8 +131,18 @@ def github_client() -> FakeGitHubOAuthClient:
 
 
 @pytest.fixture
-def api_app(api_settings: Settings, db_factory: sessionmaker[Session], github_client) -> FastAPI:
-    from app.api.deps import get_github_oauth_client
+def github_app_client() -> FakeGitHubAppClient:
+    return FakeGitHubAppClient()
+
+
+@pytest.fixture
+def api_app(
+    api_settings: Settings,
+    db_factory: sessionmaker[Session],
+    github_client: FakeGitHubOAuthClient,
+    github_app_client: FakeGitHubAppClient,
+) -> FastAPI:
+    from app.api.deps import get_github_app_client, get_github_oauth_client
 
     app = create_app(api_settings)
 
@@ -125,6 +155,7 @@ def api_app(api_settings: Settings, db_factory: sessionmaker[Session], github_cl
 
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_github_oauth_client] = lambda: github_client
+    app.dependency_overrides[get_github_app_client] = lambda: github_app_client
     return app
 
 

@@ -2,8 +2,8 @@
 
 - **Version:** 1.0
 - **Date:** 2026-12-22
-- **Scope:** controls implemented in the backend through Phase 3
-  (authentication & authorization). Planned controls are labelled **Planned**.
+- **Scope:** controls implemented in the backend through Phase 4
+  (GitHub App integration). Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -95,6 +95,87 @@ cross-tenant 404s for org/member/repo endpoints, every role boundary, last-owner
 protection, mass-assignment rejection) and `test_auth.py` (login, state
 validation/replay/expiry, session expiry, revocation, forged cookie, fixation).
 
+## 2.1 GitHub App integration (implemented — Phase 4)
+
+GitHub App credentials are configured with `GITHUB_APP_ID`,
+`GITHUB_APP_SLUG` and either `GITHUB_APP_PRIVATE_KEY` or
+`GITHUB_APP_PRIVATE_KEY_PATH` (mounted secret). When unset, installation
+endpoints return `503 github_app_not_configured`.
+
+### Tokens and keys
+
+| Item | Handling |
+|---|---|
+| App private key | `SecretStr` or mounted file, read on demand; never logged, serialised or returned; `GITHUB_API_BASE_URL` must be HTTPS (loopback allowed for tests) |
+| App JWT | RS256, `iss = app id`, 9-minute lifetime (`APP_JWT_TTL_SECONDS = 540`), generated per request, never stored |
+| Installation access token | Minted via `POST /app/installations/{id}/access_tokens`; cached in process memory only, refreshed 5 min before expiry (`GITHUB_TOKEN_REFRESH_MARGIN_SECONDS`); never in API responses or logs |
+| User OAuth token | Needed to verify the user can see an installation; encrypted with Fernet (key derived from `SECRET_KEY` via SHA-256) in `user_sessions.github_access_token_encrypted`; cleared when the session is revoked |
+
+### Installation flow
+
+```
+POST /api/v1/organizations/{org}/github/installations/start   (role >= admin)
+  API: state = random; store SHA-256(state) with user_id + organization_id (10 min TTL)
+       set HttpOnly/SameSite=Lax cookie cifi_install_state (path=/api/v1/github)
+       return {"install_url": "https://github.com/apps/{slug}/installations/new?state=..."}
+Browser -> GitHub installs/updates the App -> redirect:
+GET /api/v1/github/install/callback?installation_id=&setup_action=&state=
+  API: requires session; compare state with cookie (constant time)
+       atomically consume state row; check row.user_id == session user
+       call GitHub GET /user/installations with the user's OAuth token
+       -> 403 if installation not visible to this user
+       -> 409 if installation is linked to another organization
+       fetch installation + repositories, upsert installation and repository metadata
+       delete state cookie; 302 -> FRONTEND_URL/organizations/{org}/github
+```
+
+Ownership verification is essential because installation IDs are sequential
+integers: without the `GET /user/installations` check, any signed-in user could
+claim another organisation's installation. The state row is bound to both the
+user and the target organisation, so a state created for one organisation cannot
+be replayed against another.
+
+### Endpoints and RBAC
+
+| Endpoint | Minimum role |
+|---|---|
+| `POST /organizations/{org}/github/installations/start` | Admin |
+| `GET /organizations/{org}/github/installations` | Viewer |
+| `POST /organizations/{org}/github/installations/{installation_id}/sync` | Admin |
+| `DELETE /organizations/{org}/github/installations/{installation_id}` | Owner |
+| `GET /github/install/callback` | Authenticated session |
+
+All organisation-scoped routes use `require_organization_role`; non-members get
+`404`. `sync` re-verifies GitHub access with the acting user's token.
+
+### Sync and error handling
+
+- Repository listing is paginated (100 per page, max 50 pages). If the cap is
+  reached the client raises rather than returning a partial list, because a
+  partial list would cause the sync to delete repositories beyond the cap.
+- Repositories present locally but no longer selected in the installation are
+  deleted (their workflow runs cascade).
+- `monitoring_enabled` is a local setting and is preserved across syncs; new
+  repositories start disabled.
+- Transient failures (network, 5xx) retry up to `GITHUB_MAX_RETRIES` (default
+  3) with exponential backoff 0.5s-8s. Rate limits with a wait over 10s fail
+  fast with `503 upstream_rate_limited` instead of blocking a request/worker.
+- Non-JSON or malformed payloads map to `502 upstream_error`; `404` from GitHub
+  maps to `404`.
+
+### Tests
+
+- `tests/integration/test_github_app.py`: start flow RBAC/state binding,
+  callback ownership checks, single-use/expired/missing state, duplicate
+  linking `409`, suspended installation, list/sync/unlink permissions and
+  cross-tenant `404`s, no token leakage in responses.
+- `tests/unit/test_github_app_client.py`: JWT signing, token cache/refresh,
+  pagination, bounded retries, rate-limit behaviour, error mapping.
+- `tests/unit/test_openapi_safety.py`: no secret-shaped fields in the OpenAPI
+  schema.
+- `tests/unit/test_crypto.py`: encryption round-trip, wrong key and tamper
+  detection.
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |
@@ -107,7 +188,7 @@ validation/replay/expiry, session expiry, revocation, forged cookie, fixation).
 | Body limit | `MAX_REQUEST_BODY_BYTES` (default 1 MB); checks `Content-Length` and counts chunked bytes; returns `413` envelope |
 | Docs exposure | `/docs`, `/redoc`, `/openapi.json` disabled by default in production; `DOCS_ENABLED` overrides |
 | Error responses | Uniform envelope; validation errors stripped to location/message/type; unexpected exceptions return generic 500 and are logged server-side |
-| Secrets | `DATABASE_URL` and `GITHUB_OAUTH_CLIENT_SECRET` are `SecretStr`; settings validation uses `hide_input_in_errors=True` |
+| Secrets | `DATABASE_URL`, `GITHUB_OAUTH_CLIENT_SECRET`, `SECRET_KEY`, `GITHUB_APP_PRIVATE_KEY` are `SecretStr`; settings validation uses `hide_input_in_errors=True`; `SECRET_KEY` (>= 32 chars) is required in production and whenever OAuth is configured |
 
 ## 4. Database security (implemented)
 
@@ -126,7 +207,6 @@ validation/replay/expiry, session expiry, revocation, forged cookie, fixation).
 |---|---|---|
 | CSRF | Per-session CSRF token for browser mutations | 12 |
 | Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 11/15 |
-| GitHub App | App JWT, short-lived installation tokens kept server-side, never in API schemas | 4 |
 | Webhooks | HMAC-SHA256 verification over raw body, constant-time compare, delivery dedupe | 5 |
 | Logs | Secret redaction before storage, ANSI stripping, size caps, safe archive handling | 6/7 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |

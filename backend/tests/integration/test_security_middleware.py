@@ -19,6 +19,7 @@ def _settings(**overrides: object) -> Settings:
         "database_url": VALID_URL,
         "environment": "test",
         "log_level": "INFO",
+        "secret_key": "test-secret-key-for-settings-tests-only-32chars",
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]

@@ -52,3 +52,31 @@ def test_debug_is_rejected_in_production() -> None:
 def test_pool_size_bounds_are_enforced() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, database_url=VALID_URL, db_pool_size=0)
+
+
+def test_production_requires_secret_key() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, environment="production", database_url=VALID_URL)
+
+    settings = Settings(
+        _env_file=None,
+        environment="production",
+        database_url=VALID_URL,
+        secret_key="x" * 32,
+    )
+    assert settings.session_cookie_secure_resolved is True
+
+
+def test_github_app_id_requires_private_key() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, database_url=VALID_URL, github_app_id=123)
+
+
+def test_frontend_url_must_be_http() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, database_url=VALID_URL, frontend_url="javascript:alert(1)")
+
+
+def test_github_api_base_url_requires_https_or_loopback() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, database_url=VALID_URL, github_api_base_url="http://evil.example")

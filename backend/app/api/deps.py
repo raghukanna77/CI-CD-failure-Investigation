@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -18,10 +19,12 @@ from app.core.config import Settings
 from app.core.dependencies import get_app_settings, get_db
 from app.core.exceptions import (
     ForbiddenError,
+    GitHubAppNotConfiguredError,
     NotFoundError,
     OAuthNotConfiguredError,
     UnauthenticatedError,
 )
+from app.integrations.github_app import GitHubAppClient
 from app.integrations.github_oauth import GitHubOAuthClient
 from app.models.github import Repository
 from app.models.organization import Organization, OrganizationMember
@@ -45,6 +48,45 @@ def get_github_oauth_client(settings: SettingsDep) -> GitHubOAuthClient:
         client_id=client_id,
         client_secret=client_secret.get_secret_value(),
         redirect_uri=settings.github_oauth_redirect_uri,
+    )
+
+
+@lru_cache(maxsize=8)
+def _cached_github_app_client(
+    app_id: int,
+    private_key_pem: str,
+    base_url: str,
+    max_retries: int,
+    timeout_seconds: float,
+    refresh_margin_seconds: int,
+) -> GitHubAppClient:
+    return GitHubAppClient(
+        app_id=app_id,
+        private_key_pem=private_key_pem,
+        base_url=base_url,
+        max_retries=max_retries,
+        timeout_seconds=timeout_seconds,
+        refresh_margin_seconds=refresh_margin_seconds,
+    )
+
+
+def get_github_app_client(settings: SettingsDep) -> GitHubAppClient:
+    """Return a process-wide client so installation tokens stay cached.
+
+    The cache key includes the private key PEM (kept in process memory only,
+    never logged). A settings change or restart produces a fresh client.
+    """
+    app_id = settings.github_app_id
+    private_key = settings.github_private_key_pem
+    if app_id is None or private_key is None:
+        raise GitHubAppNotConfiguredError()
+    return _cached_github_app_client(
+        app_id,
+        private_key,
+        settings.github_api_base_url,
+        settings.github_max_retries,
+        settings.github_timeout_seconds,
+        settings.github_token_refresh_margin_seconds,
     )
 
 

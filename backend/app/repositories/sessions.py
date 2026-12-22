@@ -21,6 +21,7 @@ def add_session(
     expires_at: datetime,
     ip_address: str | None,
     user_agent: str | None,
+    github_access_token_encrypted: str | None = None,
 ) -> UserSession:
     row = UserSession(
         user_id=user_id,
@@ -28,6 +29,7 @@ def add_session(
         expires_at=expires_at,
         ip_address=ip_address,
         user_agent=user_agent,
+        github_access_token_encrypted=github_access_token_encrypted,
     )
     session.add(row)
     session.flush()
@@ -52,6 +54,8 @@ def get_active_session_by_hash(
 def revoke_session(session: Session, row: UserSession, *, now: datetime) -> None:
     if row.revoked_at is None:
         row.revoked_at = now
+        # Drop the stored GitHub user token on revocation (data minimisation).
+        row.github_access_token_encrypted = None
         session.flush()
 
 
@@ -73,25 +77,35 @@ def add_oauth_state(
     state_hash: str,
     expires_at: datetime,
     redirect_uri: str | None,
+    user_id: uuid.UUID | None = None,
+    organization_id: uuid.UUID | None = None,
 ) -> OAuthState:
-    row = OAuthState(state_hash=state_hash, expires_at=expires_at, redirect_uri=redirect_uri)
+    row = OAuthState(
+        state_hash=state_hash,
+        expires_at=expires_at,
+        redirect_uri=redirect_uri,
+        user_id=user_id,
+        organization_id=organization_id,
+    )
     session.add(row)
     session.flush()
     return row
 
 
-def consume_oauth_state(session: Session, state_hash: str, *, now: datetime) -> bool:
-    """Atomically mark a state as used. Returns False if unknown/expired/used."""
-    result = cast(
-        CursorResult[Any],
-        session.execute(
-            update(OAuthState)
-            .where(
-                OAuthState.state_hash == state_hash,
-                OAuthState.consumed_at.is_(None),
-                OAuthState.expires_at > now,
-            )
-            .values(consumed_at=now)
-        ),
+def consume_oauth_state(session: Session, state_hash: str, *, now: datetime) -> OAuthState | None:
+    """Atomically mark a state as used; returns the row or None.
+
+    ``UPDATE ... RETURNING`` makes consumption single-use even under concurrent
+    callbacks: only one statement can flip ``consumed_at`` from NULL.
+    """
+    statement = (
+        update(OAuthState)
+        .where(
+            OAuthState.state_hash == state_hash,
+            OAuthState.consumed_at.is_(None),
+            OAuthState.expires_at > now,
+        )
+        .values(consumed_at=now)
+        .returning(OAuthState)
     )
-    return bool(result.rowcount)
+    return session.scalars(statement, execution_options={"populate_existing": True}).one_or_none()

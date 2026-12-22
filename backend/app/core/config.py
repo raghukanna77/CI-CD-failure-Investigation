@@ -76,6 +76,20 @@ class Settings(BaseSettings):
     session_cookie_secure: bool | None = None
     oauth_state_cookie_name: str = "cifi_oauth_state"
     oauth_state_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+    # Used to encrypt stored GitHub user tokens at rest (Fernet/SHA-256 key).
+    secret_key: SecretStr | None = None
+
+    # GitHub App. The private key is never logged or returned by the API.
+    github_app_id: int | None = None
+    github_app_slug: str | None = None
+    github_app_private_key: SecretStr | None = None
+    github_app_private_key_path: Path | None = None
+    github_api_base_url: str = "https://api.github.com"
+    github_max_retries: int = Field(default=3, ge=0, le=6)
+    github_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    github_token_refresh_margin_seconds: int = Field(default=300, ge=0, le=1800)
+    github_install_state_cookie_name: str = "cifi_install_state"
+    github_install_state_ttl_seconds: int = Field(default=600, ge=60, le=3600)
 
     @property
     def is_production(self) -> bool:
@@ -101,6 +115,34 @@ class Settings(BaseSettings):
         if self.session_cookie_secure is not None:
             return self.session_cookie_secure
         return self.is_production
+
+    @property
+    def secret_key_value(self) -> str:
+        """Return the encryption key; raises if it was not configured.
+
+        Validation guarantees it is present whenever OAuth or production is
+        active, so callers can rely on it.
+        """
+        if self.secret_key is None or not self.secret_key.get_secret_value():
+            raise RuntimeError("SECRET_KEY is not configured")
+        return self.secret_key.get_secret_value()
+
+    @property
+    def github_app_configured(self) -> bool:
+        return self.github_app_id is not None and self.github_private_key_pem is not None
+
+    @property
+    def github_private_key_pem(self) -> str | None:
+        """Resolve the PEM from the inline secret or a key file."""
+        if self.github_app_private_key is not None:
+            value = self.github_app_private_key.get_secret_value().strip()
+            if value:
+                return value
+        if self.github_app_private_key_path is not None:
+            path = self.github_app_private_key_path
+            if path.is_file():
+                return path.read_text(encoding="utf-8").strip()
+        return None
 
     @property
     def sqlalchemy_url(self) -> str:
@@ -141,6 +183,24 @@ class Settings(BaseSettings):
             raise ValueError("GITHUB_OAUTH_REDIRECT_URI must start with http:// or https://")
         if not self.frontend_url.startswith(("http://", "https://")):
             raise ValueError("FRONTEND_URL must start with http:// or https://")
+
+        needs_secret_key = self.is_production or self.oauth_configured
+        if needs_secret_key:
+            key = self.secret_key.get_secret_value() if self.secret_key else ""
+            if len(key) < 32:
+                raise ValueError(
+                    "SECRET_KEY must be set to at least 32 characters when "
+                    "ENVIRONMENT=production or GitHub OAuth is configured"
+                )
+        if self.github_app_id is not None and self.github_private_key_pem is None:
+            raise ValueError(
+                "GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH is required "
+                "when GITHUB_APP_ID is set"
+            )
+        if not self.github_api_base_url.startswith(
+            ("https://", "http://127.0.0.1", "http://localhost")
+        ):
+            raise ValueError("GITHUB_API_BASE_URL must use HTTPS (or loopback for tests)")
         return self
 
 

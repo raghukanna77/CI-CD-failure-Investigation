@@ -203,6 +203,7 @@ def test_logout_revokes_session_and_clears_cookie(
         row = db.scalar(select(UserSession))
         assert row is not None
         assert row.revoked_at is not None
+        assert row.github_access_token_encrypted is None
 
     # Even if a client kept the old cookie, it must be rejected.
     old_cookie = api_client.cookies.get(SESSION_COOKIE)
@@ -320,6 +321,27 @@ def test_session_token_is_not_exposed_in_me_response(api_client: TestClient) -> 
     assert token
     body = api_client.get("/api/v1/auth/me").text
     assert token not in body
+
+
+def test_github_access_token_is_stored_encrypted(
+    api_client: TestClient, db_factory: sessionmaker[Session]
+) -> None:
+    from app.security.crypto import decrypt_secret
+
+    _login(api_client)
+    with db_factory() as db:
+        row = db.scalar(select(UserSession))
+        assert row is not None
+        encrypted = row.github_access_token_encrypted
+        assert encrypted is not None
+        assert "gho_fake_access_token" not in encrypted
+        assert (
+            decrypt_secret(
+                encrypted,
+                secret_key="test-secret-key-for-encryption-only-not-production",
+            )
+            == "gho_fake_access_token"
+        )
 
 
 def test_uuid_user_id_is_serialised(api_client: TestClient) -> None:
