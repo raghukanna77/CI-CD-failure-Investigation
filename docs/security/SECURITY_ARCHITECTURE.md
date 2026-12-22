@@ -1,10 +1,11 @@
 # Security architecture
 
-- **Version:** 1.4
+- **Version:** 1.5
 - **Date:** 2026-12-22
-- **Scope:** controls implemented in the backend through Phase 8
-  (workflow/log retrieval, redaction, storage, deterministic parsing and failure
-  classification). Planned controls are labelled **Planned**.
+- **Scope:** controls implemented in the backend through Phase 9
+  (workflow/log retrieval, redaction, storage, deterministic parsing, failure
+  classification and historical comparison). Planned controls are labelled
+  **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -418,8 +419,39 @@ generic.
   idempotency/force, stored-log classification, RBAC, tenant `404`, timeout
   metadata, expired log, classification replacement).
 
-Historical comparisons, evidence persistence and hypotheses are **Planned**
-(Phase 9-10); synchronous execution moves to Celery workers in Phase 11.
+## 2.6 Historical comparison (implemented — Phase 9)
+
+`app/analysis/comparison.py` compares a target run snapshot with a baseline run
+snapshot deterministically; `app/services/comparisons.py` selects baselines and
+persists plans.
+
+- **Baseline selection:** repository/workflow scoped, earlier completed runs
+  only, ordered by `(created_at, github_run_id)`: `previous_success` (any
+  branch), `previous_failure` (any branch), and `same_branch_success` only when
+  it differs from `previous_success`. Cross-repository/cross-tenant runs are
+  never selected; no baseline produces an explicit `baseline_available: false`
+  comparison.
+- **Signals:** conclusion changes, newly failing/passing jobs, added/removed
+  jobs, failed steps, duration delta/ratio (`>= 1.5x` anomaly), new/resolved/
+  shared failure signal kinds and counts.
+- **Data minimisation:** comparison summaries/details contain counts, job/step
+  names, conclusions, durations and signal kinds only; log excerpts, raw log
+  content and storage keys never enter comparison output. Summary job lists are
+  capped at 20 names.
+- **Bounds/limitations:** at most 50 jobs per run, 20 baseline job logs parsed
+  per baseline, one baseline per comparison type; only stored redacted logs are
+  parsed. Expired/unreadable/missing/truncated logs and caps are recorded as
+  limitations instead of failing the report.
+- **Persistence:** `historical_comparisons` rows (type, baseline run FK,
+  summary, JSONB details, limitations) are written in the same transaction as
+  the report and replaced on forced reclassification.
+- **API:** included in `GET/POST /repositories/{id}/runs/{run_id}/investigation`
+  with existing viewer/developer RBAC and tenant scoping.
+- **Tests:** `tests/unit/test_comparison.py` and
+  `tests/integration/test_comparisons_api.py`.
+
+Evidence persistence and hypotheses are **Planned** (Phase 10); synchronous
+execution moves to Celery workers in Phase 11.
 
 ## 3. Transport and HTTP hardening (implemented)
 
@@ -452,7 +484,7 @@ Historical comparisons, evidence persistence and hypotheses are **Planned**
 |---|---|---|
 | CSRF | Per-session CSRF token for browser mutations | 12 |
 | Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 11/15 |
-| Logs | Safe frontend text rendering, evidence/hypothesis persistence, historical comparison, worker task limits, scheduled retention | 9/10/11/12 |
+| Logs | Safe frontend text rendering, evidence/hypothesis persistence, worker task limits, scheduled retention | 10/11/12 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
 | CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Dependabot, pinned Actions | 18 |

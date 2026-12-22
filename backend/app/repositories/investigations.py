@@ -24,7 +24,10 @@ def get_report_for_run(session: Session, run_id: uuid.UUID) -> InvestigationRepo
     statement = (
         select(InvestigationReport)
         .where(InvestigationReport.workflow_run_id == run_id)
-        .options(selectinload(InvestigationReport.classifications))
+        .options(
+            selectinload(InvestigationReport.classifications),
+            selectinload(InvestigationReport.comparisons),
+        )
         .execution_options(populate_existing=True)
     )
     return session.scalar(statement)

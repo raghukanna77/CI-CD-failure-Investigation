@@ -15,7 +15,7 @@ Last updated: 2026-12-22
 | 6 | Workflow & log retrieval, storage, redaction | **Complete** |
 | 7 | Log normalization & parsing | **Complete** |
 | 8 | Failure classification | **Complete** |
-| 9 | Historical comparison | Not started |
+| 9 | Historical comparison | **Complete** |
 | 10 | Evidence & root-cause hypotheses | Not started |
 | 11 | Investigation orchestration (Celery/Redis) | Not started |
 | 12 | Frontend application | Not started |
@@ -589,6 +589,84 @@ uvx bandit -r app                    -> 0 issues, 0 files skipped
   and webhook-triggered enqueueing arrive in Phase 11.
 - Classifier rules are heuristic and conservative; no LLM is used or required.
 
+## Phase 9 - historical comparison (complete)
+
+### Implemented
+
+- `app/analysis/comparison.py` (pure, deterministic, no LLM, no log text):
+  - `RunSnapshot` / `JobSnapshot` and `compare_runs(target, baseline,
+    comparison_type, limitations=...) -> ComparisonPlan`.
+  - Detects conclusion changes, newly failing/passing jobs, added/removed jobs,
+    failed steps per job, duration delta/ratio with a `>= 1.5x` anomaly flag
+    (ratio omitted when the baseline duration is zero), and new/resolved/shared
+    failure signal kinds with counts.
+  - Details contain counts, job/step names, conclusions, durations and signal
+    kinds only; log excerpts and raw log content never enter comparison details
+    or summaries. Long job lists in summaries are capped at 20 names.
+  - `no_baseline_plan()` produces an explicit skipped comparison
+    (`details={"baseline_available": false}`) instead of inventing a baseline.
+- `app/services/comparisons.py`:
+  - Baseline selection is deterministic and repository/workflow scoped:
+    `previous_success` = most recent earlier completed successful run of the
+    same workflow (any branch); `previous_failure` = most recent earlier
+    completed failed run; `same_branch_success` = most recent earlier successful
+    run on the target branch, only when it differs from `previous_success`.
+    "Earlier" is `(created_at, github_run_id)` ordering with the target run
+    excluded; other repositories/tenants are never considered.
+  - Runs missing a workflow id/name or conclusion are not used as baselines.
+  - Bounded work: at most 50 jobs per run, at most 20 baseline job logs parsed
+    per baseline (stored redacted logs only), one baseline per comparison type.
+  - Expired, unreadable, missing and truncated baseline logs, capped log counts
+    and missing/truncated target logs are recorded as limitations rather than
+    failing the investigation.
+- `app/services/investigations.py`: `classify_run` now builds comparison plans
+  from the same parsed observations and persists `historical_comparisons` rows
+  (type, baseline run FK, summary, JSONB details, limitations) inside the same
+  transaction as the report/classifications; forced reclassification deletes
+  and replaces comparisons. Report summary notes how many earlier runs were
+  compared or that no baseline was available.
+- `app/repositories/workflows.py`: `list_jobs_for_run_with_steps` (ordered,
+  bounded, eager steps + log). `app/repositories/investigations.py` eager-loads
+  comparisons with the report.
+- API: `GET/POST /repositories/{id}/runs/{run_id}/investigation` responses now
+  include `comparisons` ordered by type (`previous_success`,
+  `previous_failure`, `same_branch_success`), tenant scoped with the existing
+  viewer/developer RBAC. No schema migration needed (`historical_comparisons`
+  existed from Phase 2).
+
+### Tests
+
+- `tests/unit/test_comparison.py` (7): identical runs, previous-success deltas
+  and duration anomaly, recovered/added/removed jobs and resolved signals,
+  zero-duration baseline, limitations appended to summary, bounded summary job
+  lists, explicit no-baseline plan, deterministic equality.
+- `tests/integration/test_comparisons_api.py` (6): all three comparison types
+  with baseline selection/ordering and tenant isolation, log excerpts/storage
+  keys not exposed, persisted rows + forced rerun replacement, same-branch
+  dedup when equal to previous success, no-baseline comparison, baseline
+  without logs limitation, expired baseline log skipped with limitation.
+- Full suite: **368 passed** with `TEST_DATABASE_URL` set.
+
+### Verification
+
+```text
+uv run ruff format --check app tests -> 111 files already formatted
+uv run ruff check app tests          -> All checks passed!
+uv run mypy app                      -> Success: no issues found in 78 source files
+uv run pytest                        -> 368 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit    -> No known vulnerabilities found
+uvx bandit -r app                    -> 0 issues, 0 files skipped
+```
+
+### Not done in Phase 9 (tracked)
+
+- Comparison currently reads/parses baseline logs synchronously inside the
+  request; Phase 11 moves this to Celery workers.
+- Evidence items and root-cause hypotheses are still not persisted (Phase 10);
+  classifications carry in-memory evidence anchors only.
+- No log-similarity scoring beyond failure signal-kind deltas; comparisons are
+  metadata/signal based and deterministic.
+
 ## Security integration
 
 ### Threat model
@@ -602,11 +680,11 @@ storage), T11 (tokens never exposed), T12 (health payload disclosure), T16 (SQL
 injection by construction), T22 (installation hijacking); T06 partial (backend
 ANSI/control stripping; frontend rendering pending); T07 partial (investigation
 rows/engine version exist; no audit events/actor attribution); T13 partial
-(ingestion size/line/fan-out caps, bounded parser and classifier; worker limits
-pending); T14 mitigated by design (no archive extraction; local storage path
-guards); T15 partial (body caps + webhook HMAC; rate limiting planned Phase
-11/15); T19 partial (deterministic parser/classifier treat log text as data;
-LLM adapter not built).
+(ingestion size/line/fan-out caps, bounded parser, classifier and comparison
+baseline bounds; worker limits pending); T14 mitigated by design (no archive
+extraction; local storage path guards); T15 partial (body caps + webhook HMAC;
+rate limiting planned Phase 11/15); T19 partial (deterministic parser/
+classifier/comparison treat log text as data; LLM adapter not built).
 
 ### Baseline scans
 
@@ -646,7 +724,8 @@ results: 0
 | Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
 | Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request | Phase 10 (evidence persistence) |
 | Investigation evidence/hypotheses not persisted | Classifications persisted; evidence objects in memory only | Phase 10 |
-| Investigation execution is synchronous | Request holds DB connection during classification; bounded by log caps | Phase 11 (Celery) |
+| Historical comparison parses baseline logs synchronously | Bounded to 3 baselines x 50 jobs x 20 logs; request holds DB connection | Phase 11 (Celery) |
+| Investigation execution is synchronous | Request holds DB connection during classification/comparison; bounded by log caps | Phase 11 (Celery) |
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
 
 ## Outstanding decisions
@@ -664,20 +743,26 @@ results: 0
 
 ## Next implementation task
 
-**Phase 9 - Historical comparison**:
+**Phase 10 - Evidence and root-cause hypotheses**:
 
-1. Compare a failed run with earlier runs of the same workflow/branch (previous
-   success, previous failure, same-branch success) using tenant-scoped queries
-   over stored runs/jobs/steps and redacted logs; define bounded baseline
-   selection.
-2. Deterministic comparison signals: conclusion/status changes, failing vs
-   passing jobs/steps, duration anomalies, new/removed failure signals, log
-   similarity or signal deltas; persist `historical_comparisons` rows with
-   summary, JSONB details, limitations and baseline run reference.
-3. Integrate comparison into the investigation report service without breaking
-   Phase 8 classification idempotency; expose via the report response/endpoint
-   with tenant scoping and RBAC.
-4. Tests: baseline selection precedence/bounds, previous success/failure/same
-   branch comparisons, no-baseline case, duration/signal deltas, cross-tenant
-   isolation, idempotent/forced reruns, malformed/expired logs.
-5. Update threat model, security architecture, progress docs and changelog.
+1. Persist `evidence_items` for each investigation report from classification
+   evidence anchors and parsed signals: bounded, redacted excerpts with job id,
+   job name, log line numbers, signal kind, source (`log`, `metadata`,
+   `comparison`) and stable ordering; never store unredacted content or storage
+   keys.
+2. Generate deterministic `root_cause_hypotheses` from the primary/secondary
+   classifications and comparison deltas with confidence, rationale and linked
+   evidence rows (`hypothesis_evidence`); keep `unknown` honest with no invented
+   root cause.
+3. Optionally add an LLM explanation adapter that only explains extracted
+   evidence (redacted, bounded, no tools, no ability to override deterministic
+   category/hypotheses) and is disabled by default; deterministic engine must
+   work fully without it.
+4. Expose evidence/hypotheses in the investigation report response with tenant
+   scoping and RBAC; ensure forced reclassification replaces evidence/hypothesis
+   rows atomically.
+5. Tests: evidence anchoring/ordering/bounds/redaction, hypothesis rules and
+   unknown case, hypothesis-evidence links, forced rerun replacement, API
+   auth/RBAC/tenant isolation and no secret/excerpt leakage in explanations.
+6. Update threat model (T06/T07/T19), security architecture, progress docs and
+   changelog.

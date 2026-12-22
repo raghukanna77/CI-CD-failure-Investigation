@@ -84,5 +84,18 @@ def list_jobs_for_run(session: Session, run_id: uuid.UUID) -> list[WorkflowJob]:
     return list(session.scalars(statement).all())
 
 
+def list_jobs_for_run_with_steps(
+    session: Session, run_id: uuid.UUID, *, limit: int
+) -> list[WorkflowJob]:
+    statement = (
+        select(WorkflowJob)
+        .where(WorkflowJob.workflow_run_id == run_id)
+        .order_by(WorkflowJob.github_job_id)
+        .limit(limit)
+        .options(selectinload(WorkflowJob.steps), selectinload(WorkflowJob.log))
+    )
+    return list(session.scalars(statement).all())
+
+
 def get_log_for_job(session: Session, job_id: uuid.UUID) -> WorkflowLog | None:
     return session.scalar(select(WorkflowLog).where(WorkflowLog.workflow_job_id == job_id))

@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.5
+- **Version:** 1.6
 - **Date:** 2026-12-22
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 8
-  and the planned Phase 9-17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 9
+  and the planned Phase 10-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,11 +11,11 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 8)
+### Implemented today (through Phase 9)
 
 ```
 Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
-                               │                        └─ log metadata + report/classifications
+                               │                        └─ log metadata + reports/classifications/comparisons
                                ├── /health, /health/ready
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
                                ├── /api/v1/organizations/*, /api/v1/repositories/*
@@ -27,7 +27,7 @@ Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> Postgr
                                         └──HTTPS──> GitHub REST API (App JWT / installation token)
                                                          └─ job logs ─> redact ─> log storage (local/S3)
                                                                           └─ deterministic parser ─> signals
-                                                                          └─ deterministic classifier ─> report
+                                                                          └─ deterministic classifier + historical comparison ─> report
 GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 ```
 
@@ -37,19 +37,19 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
   repository, workflow run and workflow job events; pull-based run sync and
   bounded job log retrieval with redaction before storage; deterministic log
   parsing into bounded, line-anchored signals; deterministic failure
-  classification persisted in investigation reports/classifications.
+  classification persisted in investigation reports/classifications; bounded
+  deterministic historical comparison persisted in `historical_comparisons`.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
   (`docker-compose.yml`). Log bodies live in local filesystem storage
   (development) or S3-compatible object storage; PostgreSQL holds metadata,
-  server-generated storage keys, reports and classifications only.
+  server-generated storage keys, reports, classifications and comparisons only.
 - Configuration comes from environment variables / `.env`
   (`backend/app/core/config.py`); secrets use `SecretStr`.
 - Tests: `backend/tests/`.
 
 ### Planned (not built)
 
-- Historical comparison, evidence graph and root-cause hypotheses, optional LLM
-  adapter (Phase 9-10).
+- Evidence graph and root-cause hypotheses, optional LLM adapter (Phase 10).
 - Celery + Redis workers (Phase 11); investigation enqueue on webhook events and
   scheduled log retention.
 - React frontend (Phase 12).
@@ -234,13 +234,14 @@ Planned / Accepted.
   actor + correlation ID; `engine_version` stored per investigation.
 - **Verification test:** state transitions produce events; events cannot be
   updated through the API.
-- **Status:** **Partial — Phase 8.** `investigation_jobs`,
-  `investigation_reports` and `failure_classifications` exist, forced
-  reclassification increments the job attempt, and `engine_version` is stored
-  per report; structured logs exist (`backend/app/core/logging.py`). There is
-  still no append-only `investigation_events` table or actor attribution for
-  who triggered/reclassified an investigation (audit log table exists but is
-  not written by these routes).
+- **Status:** **Partial — Phase 8-9.** `investigation_jobs`,
+  `investigation_reports`, `failure_classifications` and
+  `historical_comparisons` exist, forced reclassification increments the job
+  attempt, and `engine_version` is stored per report; structured logs exist
+  (`backend/app/core/logging.py`). There is still no append-only
+  `investigation_events` table or actor attribution for who
+  triggered/reclassified an investigation (audit log table exists but is not
+  written by these routes).
 
 ### T08 — Secret leakage via logs or error responses (Information disclosure) — High
 
@@ -272,13 +273,16 @@ Planned / Accepted.
   tests with two tenants.
 - **Verification test:** `tests/security/test_tenant_isolation.py` (planned)
   asserts 404 for every cross-tenant object type.
-- **Status:** **Implemented for the current API surface — Phases 3/6/8.**
+- **Status:** **Implemented for the current API surface — Phases 3/6/8/9.**
   Tested for organization, member and repository endpoints
   (`test_authorization.py`), run/job/log endpoints (`tests/integration/
-  test_workflows_api.py`) and investigation report endpoints
+  test_workflows_api.py`), investigation report endpoints
   (`tests/integration/test_investigations_api.py`: cross-tenant run ids return
-  `404` for GET and POST). Every future repository-scoped route must keep using
-  `require_repository_role` + repository-scoped lookups.
+  `404` for GET and POST) and historical comparison baseline selection
+  (`tests/integration/test_comparisons_api.py`: baselines are restricted to the
+  same repository and never pick another tenant's runs). Every future
+  repository-scoped route must keep using `require_repository_role` +
+  repository-scoped lookups.
 
 ### T10 — Secrets embedded in CI logs (Information disclosure) — High
 
@@ -388,8 +392,12 @@ Planned / Accepted.
   (`tests/unit/test_log_parser.py`: line/long-line/signal cap tests). Phase 8
   classification runs only over bounded parsed signals, caps output at 5
   classifications and never scans raw logs itself
-  (`tests/unit/test_classification.py`). Per-task time limits and queue bounds
-  arrive with Celery in Phase 11.
+  (`tests/unit/test_classification.py`). Phase 9 comparison is bounded to 3
+  baseline types x 50 jobs x 20 baseline logs, parses only stored redacted logs
+  and records expiry/unreadable/truncation/caps as limitations
+  (`tests/unit/test_comparison.py`,
+  `tests/integration/test_comparisons_api.py`). Per-task time limits and queue
+  bounds arrive with Celery in Phase 11.
 
 ### T14 — Archive bomb / zip slip (Denial of service / path traversal) — High
 
@@ -474,15 +482,16 @@ Planned / Accepted.
   feature works with no LLM configured.
 - **Verification test:** injection fixtures cannot alter category/confidence;
   output validated against schema; no tool calls available.
-- **Status:** **Partial — Phase 7-8 (deterministic parser/classifier treat logs
-  as data); LLM adapter not built.** `app/parsing/logs.py` only pattern-matches
-  bounded lines and returns structured signals/excerpts;
+- **Status:** **Partial — Phase 7-9 (deterministic parser/classifier/comparison
+  treat logs as data); LLM adapter not built.** `app/parsing/logs.py` only
+  pattern-matches bounded lines and returns structured signals/excerpts;
   `app/analysis/classification.py` maps those signals and metadata to
-  categories/confidence with fixed rules. Neither executes anything or has a
-  model/tools; `##[add-mask]` payloads are discarded and explanations never echo
-  excerpts. The optional LLM adapter remains **Planned** (Phase 10+) and must
-  receive only redacted evidence, have no tools, and never override
-  deterministic analysis.
+  categories/confidence with fixed rules; `app/analysis/comparison.py` compares
+  counts, job/step names, durations and signal kinds only (no log text in
+  summaries/details). None of them executes anything or has a model/tools;
+  `##[add-mask]` payloads are discarded and explanations never echo excerpts.
+  The optional LLM adapter remains **Planned** (Phase 10+) and must receive only
+  redacted evidence, have no tools, and never override deterministic analysis.
 
 ### T20 — Malicious agent skill (Supply chain, process) — Medium
 
@@ -539,14 +548,15 @@ Planned / Accepted.
 | Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
 | No TLS to PostgreSQL locally | Loopback only | Phase 17 |
 | Secret detection is pattern-based | Misses bespoke/encoded secrets; documented in T10 | Revisit with ruleset version bumps |
-| No audit trail for investigations | Investigation rows exist (reports/classifications) but no actor events/audit log writes; forced reclassification is not attributable | Phase 11/15 |
+| No audit trail for investigations | Investigation rows exist (reports/classifications/comparisons) but no actor events/audit log writes; forced reclassification is not attributable | Phase 11/15 |
+| Historical comparison reads baseline logs synchronously | Bounded (3 baselines x 50 jobs x 20 logs) but holds a DB connection during the request | Phase 11 |
 | `pytest` Starlette/httpx deprecation warning | Test tooling only, no runtime impact | Upstream `httpx2` support |
 
 ## 8. Risk register (summary)
 
 | ID | Threat | Severity | Status | Target phase |
 |---|---|---|---|---|
-| T09 | Cross-tenant IDOR | Critical | **Implemented** (current endpoints) | 3/5/6/8 |
+| T09 | Cross-tenant IDOR | Critical | **Implemented** (current endpoints) | 3/5/6/8/9 |
 | T01 | Forged webhook | High | **Implemented** | 5 |
 | T02 | Login CSRF | High | **Implemented** | 3 |
 | T03 | Session theft | High | **Implemented** | 3 |
@@ -555,10 +565,10 @@ Planned / Accepted.
 | T08 | Secret leakage via logs/errors | High | **Implemented** | 1 |
 | T10 | Secrets in CI logs | High | **Implemented** (pattern-based) | 6 |
 | T11 | Token exposed to browser | High | **Implemented** | 4 |
-| T13 | Unbounded log processing | High | Partial (ingestion + parser bounds) | 6/11 |
+| T13 | Unbounded log processing | High | Partial (ingestion + parser + comparison bounds) | 6/11 |
 | T14 | Archive bomb / zip slip | High | Mitigated by design (no archives) | 6 |
 | T17 | Supply-chain compromise | High | Partial | 2/10 |
-| T19 | Prompt injection | High | Partial (deterministic parser/classifier; no LLM yet) | 10 |
+| T19 | Prompt injection | High | Partial (deterministic parser/classifier/comparison; no LLM yet) | 10 |
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
 | T06 | Log/terminal injection | Medium | Partial (backend strip; frontend pending) | 6/8 |

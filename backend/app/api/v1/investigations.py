@@ -20,7 +20,7 @@ from app.api.deps import (
     require_repository_role,
 )
 from app.core.exceptions import NotFoundError
-from app.models.enums import OrganizationRole
+from app.models.enums import ComparisonType, OrganizationRole
 from app.repositories import investigations as investigation_repo
 from app.repositories import workflows as workflow_repo
 from app.schemas.investigations import InvestigationReportOut
@@ -35,11 +35,23 @@ DeveloperRepository = Annotated[
     RepositoryAccess, Depends(require_repository_role(OrganizationRole.DEVELOPER))
 ]
 
+_COMPARISON_ORDER = {
+    ComparisonType.PREVIOUS_SUCCESS: 0,
+    ComparisonType.PREVIOUS_FAILURE: 1,
+    ComparisonType.SAME_BRANCH_SUCCESS: 2,
+}
+
 
 def _report_out(report) -> InvestigationReportOut:
     output = InvestigationReportOut.model_validate(report)
     output.classifications.sort(
         key=lambda item: (not item.is_primary, -item.confidence, item.category.value)
+    )
+    output.comparisons.sort(
+        key=lambda item: (
+            _COMPARISON_ORDER.get(item.comparison_type, 99),
+            str(item.baseline_workflow_run_id or ""),
+        )
     )
     return output
 

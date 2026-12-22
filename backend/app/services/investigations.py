@@ -1,9 +1,10 @@
-"""Deterministic investigation classification service.
+"""Deterministic investigation classification and historical comparison service.
 
 Phase 8 persists the classification stage of an investigation: one
 ``investigation_jobs`` row per workflow run, an ``investigation_reports`` row,
-and ranked ``failure_classifications``. Later phases add historical
-comparisons, evidence items and hypotheses to the same report, and Phase 11
+and ranked ``failure_classifications``. Phase 9 adds bounded deterministic
+``historical_comparisons`` against earlier completed runs of the same workflow.
+Later phases add evidence items and hypotheses to the same report, and Phase 11
 moves execution into Celery workers.
 """
 
@@ -26,12 +27,14 @@ from app.core.exceptions import LogExpiredError
 from app.models.enums import InvestigationStatus
 from app.models.investigation import (
     FailureClassification,
+    HistoricalComparison,
     InvestigationJob,
     InvestigationReport,
 )
 from app.models.workflow import WorkflowRun
 from app.repositories.investigations import get_job_for_run, get_report_for_run
 from app.repositories.workflows import list_jobs_for_run
+from app.services.comparisons import build_historical_comparisons
 from app.services.workflow_logs import parse_stored_log
 from app.storage.logs import LogStorage
 
@@ -105,9 +108,24 @@ def classify_run(
         db, storage=storage, settings=settings, run=run, now=current
     )
     result: ClassificationResult = classify_failure(observations, run_conclusion=run.conclusion)
+    comparison_plans = build_historical_comparisons(
+        db,
+        storage=storage,
+        settings=settings,
+        run=run,
+        target_observations=observations,
+        now=current,
+    )
     summary = result.summary
     if extra_limitations:
         summary = f"{summary} {' '.join(extra_limitations)}"
+    baseline_count = sum(
+        1 for plan in comparison_plans if plan.baseline_workflow_run_id is not None
+    )
+    if baseline_count:
+        summary = f"{summary} Historical comparison: {baseline_count} earlier run(s) compared."
+    else:
+        summary = f"{summary} No earlier baseline run was available for comparison."
 
     job = get_job_for_run(db, run.id)
     if job is None:
@@ -144,6 +162,11 @@ def classify_run(
                 FailureClassification.investigation_report_id == report.id
             )
         )
+        db.execute(
+            delete(HistoricalComparison).where(
+                HistoricalComparison.investigation_report_id == report.id
+            )
+        )
         db.flush()
 
     report.summary = summary
@@ -161,6 +184,17 @@ def classify_run(
                 rule_id=classification.rule_id,
                 explanation=classification.explanation,
                 is_primary=index == 0,
+            )
+        )
+    for plan in comparison_plans:
+        db.add(
+            HistoricalComparison(
+                investigation_report_id=report.id,
+                baseline_workflow_run_id=plan.baseline_workflow_run_id,
+                comparison_type=plan.comparison_type,
+                summary=plan.summary,
+                details=plan.details,
+                limitations=plan.limitations,
             )
         )
 

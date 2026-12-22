@@ -75,11 +75,21 @@ versioning follows [Semantic Versioning](https://semver.org/).
   viewer read, optional `force`) storing `investigation_jobs`,
   `investigation_reports` and ranked `failure_classifications` with tenant
   scoping, idempotency and expired-log handling.
-- Unit and integration tests (355 passing with a real test database),
+- Historical comparison (`app/analysis/comparison.py`,
+  `app/services/comparisons.py`): deterministic comparison of the target run
+  against earlier completed runs of the same workflow — `previous_success`,
+  `previous_failure` and `same_branch_success` (deduplicated) — with bounded
+  baseline selection, conclusion/job/step/duration/signal-kind deltas,
+  explicit no-baseline result and logged-limitation handling (missing, expired,
+  unreadable, truncated, capped). Summaries/details never include log excerpts
+  or storage keys. Comparisons are persisted in `historical_comparisons` inside
+  the investigation transaction and returned in the report response; forced
+  reclassification replaces them.
+- Unit and integration tests (368 passing with a real test database),
   including schema constraint, cascade, tenant-isolation, auth, RBAC,
   GitHub App, webhook signature/ingestion, HTTP client, crypto, redaction,
-  log storage, log parser, failure classifier, workflow API, investigation API
-  and OpenAPI secret-schema tests.
+  log storage, log parser, failure classifier, historical comparison, workflow
+  API, investigation API, comparison API and OpenAPI secret-schema tests.
 - Docker Compose PostgreSQL 16 service bound to loopback.
 - Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
 - Architecture overview, database design, ADRs, threat model and skill
@@ -115,12 +125,12 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Known limitations
 
-- No historical comparison, evidence/hypothesis persistence, workers or
-  frontend yet.
+- No evidence/hypothesis persistence, workers or frontend yet.
 - Parsed log signals are computed on demand; evidence excerpts are not yet
   persisted in `evidence_items` (Phase 10).
-- Investigation classification runs synchronously on the request until Celery
-  workers arrive in Phase 11.
+- Historical comparison and classification run synchronously on the request
+  until Celery workers arrive in Phase 11; baseline comparison is bounded to
+  metadata and signal-kind deltas (no semantic log similarity).
 - Webhook processing is synchronous and does not enqueue investigations until
   Celery/Redis arrive in Phase 11.
 - S3 storage is verified with a fake client only; live object-storage testing
