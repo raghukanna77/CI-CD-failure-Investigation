@@ -31,6 +31,7 @@ from app.models.investigation import (
     RootCauseHypothesis,
 )
 from app.models.organization import Organization, OrganizationMember
+from app.models.session import OAuthState, UserSession
 from app.models.user import User
 from app.models.webhook import WebhookDelivery
 from app.models.workflow import WorkflowJob, WorkflowLog, WorkflowRun, WorkflowStep
@@ -51,12 +52,14 @@ __all__ = [
     "InvestigationJob",
     "InvestigationReport",
     "InvestigationStatus",
+    "OAuthState",
     "Organization",
     "OrganizationMember",
     "OrganizationRole",
     "Repository",
     "RootCauseHypothesis",
     "User",
+    "UserSession",
     "WebhookDelivery",
     "WebhookStatus",
     "WorkflowJob",

@@ -59,7 +59,7 @@ def test_migration_created_every_model_table(db_session: Session) -> None:
     tables = set(inspect(db_session.get_bind()).get_table_names())
     expected = set(Base.metadata.tables)
     assert expected <= tables
-    assert len(expected) == 18
+    assert len(expected) == 20
 
 
 def test_database_populates_uuid_and_timestamps(db_session: Session) -> None:

@@ -9,8 +9,8 @@ Last updated: 2026-12-22
 | 0 | Repository & environment audit | **Complete** |
 | 1 | Backend foundation (config, DB, Alembic, health, tests) | **Complete** |
 | 2 | Database design, models, migrations, tenant-scoped queries | **Complete** |
-| 3 | Authentication & authorization (OAuth, sessions, RBAC) | In progress |
-| 4 | GitHub App integration | Not started |
+| 3 | Authentication & authorization (OAuth, sessions, RBAC) | **Complete** |
+| 4 | GitHub App integration | In progress |
 | 5 | Webhook ingestion | Not started |
 | 6 | Workflow & log retrieval, storage, redaction | Not started |
 | 7 | Log normalization & parsing | Not started |
@@ -156,6 +156,50 @@ $ psql -tAc "select count(*) from information_schema.tables where table_schema='
     with the standard error envelope;
   - deny-by-default CORS; explicit origins only (`*` rejected at startup).
 
+## Phase 3 - authentication & authorization (complete)
+
+### Implemented
+
+- `user_sessions` and `oauth_states` tables (migration
+  `d7adce4e5962_add_auth_sessions_and_oauth_state.py`).
+- GitHub OAuth login: `GET /api/v1/auth/github/login` (state cookie + hashed
+  single-use DB row), `GET /api/v1/auth/github/callback` (constant-time state
+  check, atomic consume, code exchange, profile fetch, user upsert, personal
+  organisation creation on first login, session fixation defence).
+- Session management: opaque token in `HttpOnly`/`SameSite=Lax`/`Secure`
+  (production) cookie, SHA-256 hash stored, configurable TTL, server-side
+  revocation on `POST /api/v1/auth/logout`, rotation on login.
+- `GET /api/v1/auth/me` returning user + memberships.
+- RBAC roles (`viewer` < `developer` < `admin` < `owner`) in
+  `app/security/permissions.py`; dependencies in `app/api/deps.py`.
+- Organisation/member endpoints and repository read/update endpoints, all
+  tenant-scoped; cross-tenant lookups return `404`.
+- Mass-assignment protection: `extra="forbid"` request schemas.
+- Injectable GitHub OAuth client (`app/integrations/github_oauth.py`); tests
+  use a fake, no network required.
+
+### Tests
+
+`test_auth.py` (18), `test_authorization.py` (24), unit tests for permissions
+and tokens (7). Full suite: **116 passed** with `TEST_DATABASE_URL` set.
+
+### Verification
+
+```text
+uv run ruff check app tests   -> All checks passed!
+uv run mypy app               -> Success: no issues found in 50 source files
+uv run pytest                 -> 116 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit -> No known vulnerabilities found
+uvx bandit -r app             -> no issues
+```
+
+### Not done in Phase 3 (tracked)
+
+- CSRF token for browser mutations (SameSite=Lax only) - Phase 12.
+- Rate limiting on auth endpoints - Phase 11/15.
+- Real GitHub OAuth credentials not configured locally; flow verified with a
+  fake client. Setup documented in `docs/security/SECURITY_ARCHITECTURE.md`.
+
 ## Security integration
 
 ### Threat model
@@ -212,16 +256,16 @@ results: 0
 
 ## Next implementation task
 
-**Phase 3 - authentication & authorization**:
+**Phase 4 - GitHub App integration**:
 
-1. Session model (server-side sessions, hashed session token, expiry,
-   revocation) and migration.
-2. GitHub OAuth login flow with cryptographic `state` (PKCE where supported),
-   callback validation, single-use codes.
-3. `HttpOnly`/`Secure`/`SameSite` session cookie, rotation on login, logout
-   revokes server-side.
-4. Authorization dependencies: current user, organisation membership,
-   role checks (`owner`, `admin`, `developer`, `viewer`); ownership-scoped
-   object queries returning `404` for cross-tenant access.
-5. Tests: auth bypass, IDOR/cross-tenant, role permissions, session expiry,
-   CSRF/state validation, mass assignment.
+1. Settings for GitHub App id, private key path/secret, slug, webhook secret
+   placeholder; private key never logged or returned.
+2. App JWT generation (RS256, short expiry) and installation access token
+   minting/caching with expiry; injectable HTTP client for tests.
+3. Endpoints to start installation (`GET /api/v1/github/install`), handle the
+   setup callback, list installation repositories with pagination, sync
+   metadata, toggle repository selection, handle suspended/revoked
+   installations.
+4. Rate-limit handling and bounded retries with backoff.
+5. Tests with mocked GitHub API responses; OpenAPI scan proving no token or key
+   fields are exposed.

@@ -64,6 +64,19 @@ class Settings(BaseSettings):
     cors_allow_origins: list[str] = Field(default_factory=list)
     max_request_body_bytes: int = Field(default=1_000_000, ge=1024, le=50_000_000)
 
+    # Authentication (GitHub OAuth). Secrets are optional so local tests and
+    # health-only deployments work; endpoints report 503 when unconfigured.
+    github_oauth_client_id: str | None = None
+    github_oauth_client_secret: SecretStr | None = None
+    github_oauth_redirect_uri: str = "http://localhost:8000/api/v1/auth/github/callback"
+    frontend_url: str = "http://localhost:5173"
+
+    session_cookie_name: str = "cifi_session"
+    session_ttl_seconds: int = Field(default=28_800, ge=300, le=2_592_000)
+    session_cookie_secure: bool | None = None
+    oauth_state_cookie_name: str = "cifi_oauth_state"
+    oauth_state_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
@@ -77,6 +90,16 @@ class Settings(BaseSettings):
 
     @property
     def hsts_enabled(self) -> bool:
+        return self.is_production
+
+    @property
+    def oauth_configured(self) -> bool:
+        return bool(self.github_oauth_client_id and self.github_oauth_client_secret)
+
+    @property
+    def session_cookie_secure_resolved(self) -> bool:
+        if self.session_cookie_secure is not None:
+            return self.session_cookie_secure
         return self.is_production
 
     @property
@@ -108,6 +131,16 @@ class Settings(BaseSettings):
         for origin in self.cors_allow_origins:
             if not origin.startswith(("http://", "https://")):
                 raise ValueError("CORS_ALLOW_ORIGINS entries must start with http:// or https://")
+        if bool(self.github_oauth_client_id) != bool(self.github_oauth_client_secret):
+            raise ValueError(
+                "GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET must be set together"
+            )
+        if self.github_oauth_redirect_uri and not self.github_oauth_redirect_uri.startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("GITHUB_OAUTH_REDIRECT_URI must start with http:// or https://")
+        if not self.frontend_url.startswith(("http://", "https://")):
+            raise ValueError("FRONTEND_URL must start with http:// or https://")
         return self
 
 

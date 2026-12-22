@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Sequence
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.github import GithubInstallation, Repository
 from app.models.organization import OrganizationMember
@@ -26,6 +26,7 @@ def _user_scope(user_id: uuid.UUID):
             OrganizationMember.organization_id == GithubInstallation.organization_id,
         )
         .where(OrganizationMember.user_id == user_id)
+        .options(selectinload(Repository.installation))
     )
 
 

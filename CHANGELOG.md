@@ -24,8 +24,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - HTTP hardening: security headers, production HSTS, CSP, `X-Request-ID`
   validation/echo/logging, request body size limit (413), deny-by-default CORS,
   docs disabled in production by default (`DOCS_ENABLED` override).
-- Unit and integration tests (46 passing with a real test database), including
-  schema constraint, cascade and tenant-isolation tests.
+- GitHub OAuth login with single-use state, server-side hashed sessions,
+  logout revocation and login rotation.
+- Organisation membership RBAC (`viewer`/`developer`/`admin`/`owner`) with
+  tenant-scoped organisation, member and repository endpoints; cross-tenant
+  lookups return 404 and request schemas forbid mass assignment.
+- Unit and integration tests (116 passing with a real test database),
+  including schema constraint, cascade, tenant-isolation, auth and RBAC tests.
 - Docker Compose PostgreSQL 16 service bound to loopback.
 - Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
 - Architecture overview, database design, ADRs, threat model and skill
@@ -37,9 +42,10 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - Validation errors and settings representations do not expose credentials.
 - Health responses expose no infrastructure details.
 - `pytest` upgraded to 9.2.0 (fixes `PYSEC-2026-1845`); `pip-audit` clean.
-- **Open:** no authentication/authorization yet (Phase 3, next), no rate
-  limiting, no CI scanning or container images yet; tracked in
-  `docs/security/THREAT_MODEL.md`.
+- Server-side sessions with SHA-256-hashed tokens, `HttpOnly`/`SameSite=Lax`
+  cookies, expiry and revocation; OAuth state CSRF protection.
+- **Open:** CSRF token for browser mutations, rate limiting, CI scanning and
+  container images; tracked in `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 

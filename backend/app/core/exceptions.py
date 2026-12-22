@@ -20,6 +20,24 @@ class AppError(Exception):
         super().__init__(self.message)
 
 
+class BadRequestError(AppError):
+    status_code = 400
+    code = "bad_request"
+    message = "The request is invalid."
+
+
+class UnauthenticatedError(AppError):
+    status_code = 401
+    code = "unauthenticated"
+    message = "Authentication is required."
+
+
+class ForbiddenError(AppError):
+    status_code = 403
+    code = "forbidden"
+    message = "You do not have permission to perform this action."
+
+
 class NotFoundError(AppError):
     status_code = 404
     code = "not_found"
@@ -32,10 +50,21 @@ class ConflictError(AppError):
     message = "The request conflicts with the current state of the resource."
 
 
+class UpstreamServiceError(AppError):
+    status_code = 502
+    code = "upstream_error"
+    message = "An upstream service returned an invalid response."
+
+
 class ServiceUnavailableError(AppError):
     status_code = 503
     code = "service_unavailable"
     message = "A required dependency is currently unavailable."
+
+
+class OAuthNotConfiguredError(ServiceUnavailableError):
+    code = "oauth_not_configured"
+    message = "GitHub OAuth is not configured on this server."
 
 
 class DatabaseUnavailableError(ServiceUnavailableError):

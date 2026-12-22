@@ -122,7 +122,10 @@ Planned / Accepted.
   redirect-URI allowlist.
 - **Verification test:** callback with missing/mismatched `state` rejected;
   reused code rejected.
-- **Status:** **Planned — Phase 4.**
+- **Status:** **Implemented — Phase 3.** Random state cookie compared in
+  constant time, hashed single-use row in `oauth_states` with expiry; tests in
+  `backend/tests/integration/test_auth.py` (missing, mismatched, replayed,
+  expired state). PKCE not used (confidential server-side client).
 
 ### T03 — Session theft and replay (Spoofing) — High
 
@@ -134,7 +137,10 @@ Planned / Accepted.
   server-side; never store GitHub tokens in browser storage.
 - **Verification test:** cookie flags asserted; expired session rejected;
   logout invalidates the session server-side.
-- **Status:** **Planned — Phase 4.**
+- **Status:** **Implemented — Phase 3.** Opaque token in `HttpOnly`,
+  `SameSite=Lax`, `Secure` (production) cookie; only SHA-256 hash stored;
+  expiry, server-side revocation on logout, rotation on login; tests in
+  `test_auth.py`.
 
 ### T04 — Webhook replay / duplicate delivery (Tampering) — Medium
 
@@ -161,7 +167,9 @@ Planned / Accepted.
   ownership resolved from the session, never from the payload.
 - **Verification test:** payload with `installation_id` ignored/rejected;
   ownership unchanged.
-- **Status:** **Planned — Phase 4.** Phase 1 has no request models.
+- **Status:** **Implemented — Phase 3** for repository and member endpoints
+  (`extra="forbid"`, mutable-only schemas, ownership resolved from session).
+  Must be repeated for every future write endpoint.
 
 ### T06 — Terminal/HTML injection through log content (Tampering) — Medium
 
@@ -218,7 +226,9 @@ Planned / Accepted.
   tests with two tenants.
 - **Verification test:** `tests/security/test_tenant_isolation.py` (planned)
   asserts 404 for every cross-tenant object type.
-- **Status:** **Planned — Phase 4.** No business objects exist yet.
+- **Status:** **Partial — Phase 3.** Implemented and tested for organization,
+  member and repository endpoints (`test_authorization.py`); planned for
+  workflow run and investigation endpoints (Phase 5+).
 
 ### T10 — Secrets embedded in CI logs (Information disclosure) — High
 
@@ -365,6 +375,20 @@ Planned / Accepted.
 - **Status:** **Partial — see skill review.** Two requested sources do not
   exist; three reviewed skills carry Snyk findings that require constraints.
 
+### T21 — CSRF on cookie-authenticated mutations (Spoofing) — Medium
+
+- **Component:** cookie-authenticated `POST`/`PATCH`/`DELETE` endpoints.
+- **Scenario:** a malicious site makes the victim's browser send a
+  state-changing request with the session cookie.
+- **Mitigation (implemented):** `SameSite=Lax` on the session cookie blocks
+  cross-site POSTs in modern browsers; CORS is deny-by-default; request bodies
+  are JSON with `extra="forbid"`.
+- **Planned:** dedicated CSRF token (`X-CSRF-Token`) bound to the session for
+  browser mutations when the frontend lands (Phase 12).
+- **Verification test:** planned `test_csrf.py` - missing/mismatched token
+  rejected with 403.
+- **Status:** **Partial.** SameSite=Lax only; token planned Phase 12.
+
 ## 6. Security assumptions
 
 1. TLS terminates at a reverse proxy / platform load balancer in production.
@@ -394,10 +418,11 @@ Planned / Accepted.
 
 | ID | Threat | Severity | Status | Target phase |
 |---|---|---|---|---|
-| T09 | Cross-tenant IDOR | Critical | Planned | 4 |
+| T09 | Cross-tenant IDOR | Critical | Partial (org/repo done) | 3/5+ |
 | T01 | Forged webhook | High | Planned | 5 |
-| T02 | Login CSRF | High | Planned | 4 |
-| T03 | Session theft | High | Planned | 4 |
+| T02 | Login CSRF | High | **Implemented** | 3 |
+| T03 | Session theft | High | **Implemented** | 3 |
+| T21 | CSRF on cookie mutations | Medium | Partial (SameSite=Lax) | 12 |
 | T08 | Secret leakage via logs/errors | High | **Implemented** | 1 |
 | T10 | Secrets in CI logs | High | Planned | 6 |
 | T11 | Token exposed to browser | High | Planned | 4 |
@@ -406,7 +431,7 @@ Planned / Accepted.
 | T17 | Supply-chain compromise | High | Partial | 2/10 |
 | T19 | Prompt injection | High | Planned | 7 |
 | T04 | Webhook replay | Medium | Planned | 5 |
-| T05 | Mass assignment | Medium | Planned | 4 |
+| T05 | Mass assignment | Medium | **Implemented** | 3 |
 | T06 | Log/terminal injection | Medium | Planned | 6/8 |
 | T07 | Missing audit trail | Medium | Partial | 3/7 |
 | T15 | Unauthenticated DoS | Medium | Partial | 5/11 |
