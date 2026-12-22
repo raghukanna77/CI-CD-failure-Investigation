@@ -16,9 +16,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import quote, urlparse
 
 import httpx
 import jwt
@@ -63,6 +66,24 @@ class RepositoryInfo:
     language: str | None
     private: bool
     archived: bool
+
+
+@dataclass(frozen=True)
+class LogDownload:
+    content: bytes
+    truncated: bool
+    content_length: int | None
+
+
+@dataclass(frozen=True)
+class _StreamResult:
+    status_code: int
+    location: str | None
+    content: bytes
+    truncated: bool
+    content_length: int | None
+    rate_limited: bool
+    retry_after: float | None
 
 
 def build_app_jwt(app_id: int, private_key_pem: str, *, now: datetime | None = None) -> str:
@@ -191,13 +212,16 @@ class GitHubAppClient:
         return False
 
     def _rate_limit_wait(self, response: httpx.Response) -> float | None:
-        retry_after = response.headers.get("retry-after")
+        return self._rate_limit_wait_from_headers(response.headers)
+
+    def _rate_limit_wait_from_headers(self, headers: Mapping[str, str]) -> float | None:
+        retry_after = headers.get("retry-after")
         if retry_after is not None:
             try:
                 return max(0.0, float(retry_after))
             except ValueError:
                 return None
-        reset = response.headers.get("x-ratelimit-reset")
+        reset = headers.get("x-ratelimit-reset")
         if reset is not None:
             try:
                 return max(0.0, float(reset) - self._clock().timestamp())
@@ -272,7 +296,14 @@ class GitHubAppClient:
 
     # --- Installation-level calls -----------------------------------------
 
-    def _paginated_items(self, path: str, *, headers: dict[str, str], key: str) -> list[dict]:
+    def _paginated_items(
+        self,
+        path: str,
+        *,
+        headers: dict[str, str],
+        key: str,
+        max_items: int | None = None,
+    ) -> list[dict]:
         items: list[dict] = []
         for page in range(1, MAX_PAGES + 1):
             response = self._request(
@@ -281,6 +312,8 @@ class GitHubAppClient:
                 headers=headers,
                 params={"per_page": PER_PAGE, "page": page},
             )
+            if response.status_code == 404:
+                raise NotFoundError("GitHub resource not found.")
             if response.status_code in (401, 403):
                 raise UpstreamServiceError("GitHub rejected the token for this request.")
             if response.status_code != 200:
@@ -292,6 +325,8 @@ class GitHubAppClient:
             if not isinstance(page_items, list):
                 raise UpstreamServiceError("GitHub returned an unexpected list payload.")
             items.extend(item for item in page_items if isinstance(item, dict))
+            if max_items is not None and len(items) >= max_items:
+                return items[:max_items]
             total = payload.get("total_count")
             if len(page_items) < PER_PAGE or (isinstance(total, int) and len(items) >= total):
                 return items
@@ -331,3 +366,244 @@ class GitHubAppClient:
             key="installations",
         )
         return {int(item["id"]) for item in raw if "id" in item}
+
+    # --- Workflow run / job retrieval --------------------------------------
+
+    @staticmethod
+    def _repository_path(full_name: str) -> str:
+        parts = full_name.split("/")
+        if (
+            len(parts) != 2
+            or any(not part or part in (".", "..") for part in parts)
+            or any("\\" in part for part in parts)
+        ):
+            raise UpstreamServiceError("GitHub returned an invalid repository name.")
+        return "/".join(quote(part, safe="") for part in parts)
+
+    def list_workflow_runs(
+        self, installation_id: int, repository_full_name: str, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= PER_PAGE:
+            raise ValueError("limit must be between 1 and 100")
+        token = self.get_installation_token(installation_id)
+        return self._paginated_items(
+            f"/repos/{self._repository_path(repository_full_name)}/actions/runs",
+            headers=self._token_headers(token),
+            key="workflow_runs",
+            max_items=limit,
+        )
+
+    def list_run_jobs(
+        self,
+        installation_id: int,
+        repository_full_name: str,
+        run_id: int,
+        *,
+        run_attempt: int = 1,
+        limit: int = PER_PAGE,
+    ) -> list[dict[str, Any]]:
+        if run_id <= 0 or run_attempt < 1:
+            raise ValueError("run_id and run_attempt must be positive")
+        if not 1 <= limit <= PER_PAGE:
+            raise ValueError("limit must be between 1 and 100")
+        token = self.get_installation_token(installation_id)
+        return self._paginated_items(
+            f"/repos/{self._repository_path(repository_full_name)}/actions/runs/"
+            f"{run_id}/attempts/{run_attempt}/jobs",
+            headers=self._token_headers(token),
+            key="jobs",
+            max_items=limit,
+        )
+
+    def download_job_log(
+        self,
+        installation_id: int,
+        repository_full_name: str,
+        job_id: int,
+        *,
+        max_bytes: int,
+    ) -> LogDownload:
+        """Download a job log without forwarding the token to the redirect host.
+
+        GitHub answers with a 302 to a short-lived object-storage URL. The API
+        request carries the installation token; the redirect request is made
+        without any Authorization header and the URL is restricted to HTTPS
+        (loopback HTTP is allowed for tests).
+        """
+        if job_id <= 0 or max_bytes <= 0:
+            raise ValueError("job_id and max_bytes must be positive")
+        token = self.get_installation_token(installation_id)
+        api_url = (
+            f"{self._base_url}/repos/{self._repository_path(repository_full_name)}"
+            f"/actions/jobs/{job_id}/logs"
+        )
+        result = self._stream_with_retries(
+            api_url,
+            headers=self._token_headers(token),
+            max_bytes=max_bytes,
+            allow_redirect=True,
+        )
+        if result.status_code == 404:
+            raise NotFoundError("GitHub job log not found.")
+        if result.status_code in (401, 403):
+            raise UpstreamServiceError("GitHub rejected the installation token.")
+        if result.status_code in (301, 302, 303, 307, 308):
+            location = result.location
+            if not location:
+                raise UpstreamServiceError("GitHub returned an invalid log redirect.")
+            safe_location = self._validate_log_redirect(location)
+            redirected = self._stream_with_retries(
+                safe_location,
+                headers={},
+                max_bytes=max_bytes,
+                allow_redirect=False,
+            )
+            if redirected.status_code == 404:
+                raise UpstreamServiceError("The log artifact is no longer available.")
+            if redirected.status_code != 200:
+                raise UpstreamServiceError("The log artifact could not be downloaded.")
+            return LogDownload(
+                content=redirected.content,
+                truncated=redirected.truncated,
+                content_length=redirected.content_length,
+            )
+        if result.status_code != 200:
+            raise UpstreamServiceError("GitHub returned an unexpected response.")
+        return LogDownload(
+            content=result.content,
+            truncated=result.truncated,
+            content_length=result.content_length,
+        )
+
+    @staticmethod
+    def _validate_log_redirect(location: str) -> str:
+        parsed = urlparse(location)
+        if parsed.scheme not in ("https", "http"):
+            raise UpstreamServiceError("The log redirect used an unsupported scheme.")
+        if parsed.username or parsed.password or not parsed.hostname:
+            raise UpstreamServiceError("The log redirect was malformed.")
+        if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise UpstreamServiceError("The log redirect must use HTTPS.")
+        return location
+
+    @contextmanager
+    def _stream_response(self, url: str, *, headers: dict[str, str]) -> Iterator[httpx.Response]:
+        if self._http is not None:
+            with self._http.stream(
+                "GET",
+                url,
+                headers=headers,
+                timeout=self._timeout,
+                follow_redirects=False,
+            ) as response:
+                yield response
+        else:
+            with (
+                httpx.Client(timeout=self._timeout) as client,
+                client.stream("GET", url, headers=headers, follow_redirects=False) as response,
+            ):
+                yield response
+
+    @staticmethod
+    def _read_limited(response: httpx.Response, max_bytes: int) -> tuple[bytes, bool]:
+        chunks: list[bytes] = []
+        total = 0
+        truncated = False
+        for chunk in response.iter_bytes():
+            if not chunk:
+                continue
+            remaining = max_bytes - total
+            if len(chunk) > remaining:
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                    total += remaining
+                truncated = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks), truncated
+
+    @staticmethod
+    def _content_length(response: httpx.Response) -> int | None:
+        value = response.headers.get("content-length")
+        if value is None or not value.isdigit():
+            return None
+        return int(value)
+
+    def _stream_once(self, url: str, *, headers: dict[str, str], max_bytes: int) -> _StreamResult:
+        with self._stream_response(url, headers=headers) as response:
+            status = response.status_code
+            content_length = self._content_length(response)
+            rate_limited = status == 429 or (
+                status == 403
+                and (
+                    response.headers.get("x-ratelimit-remaining") == "0"
+                    or "retry-after" in response.headers
+                )
+            )
+            retry_after = self._rate_limit_wait_from_headers(response.headers)
+            if status in (301, 302, 303, 307, 308):
+                return _StreamResult(
+                    status_code=status,
+                    location=response.headers.get("location"),
+                    content=b"",
+                    truncated=False,
+                    content_length=content_length,
+                    rate_limited=rate_limited,
+                    retry_after=retry_after,
+                )
+            content = b""
+            truncated = False
+            if status == 200:
+                content, truncated = self._read_limited(response, max_bytes)
+            return _StreamResult(
+                status_code=status,
+                location=None,
+                content=content,
+                truncated=truncated,
+                content_length=content_length,
+                rate_limited=rate_limited,
+                retry_after=retry_after,
+            )
+
+    def _stream_with_retries(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        max_bytes: int,
+        allow_redirect: bool,
+    ) -> _StreamResult:
+        attempt = 0
+        while True:
+            try:
+                result = self._stream_once(url, headers=headers, max_bytes=max_bytes)
+            except httpx.HTTPError as exc:
+                if attempt >= self._max_retries:
+                    raise UpstreamServiceError("GitHub API could not be reached.") from exc
+                self._sleep(self._backoff(attempt))
+                attempt += 1
+                continue
+
+            if result.rate_limited:
+                wait = result.retry_after
+                if (
+                    wait is None
+                    or wait > MAX_RATE_LIMIT_WAIT_SECONDS
+                    or attempt >= self._max_retries
+                ):
+                    raise UpstreamRateLimitError()
+                self._sleep(wait)
+                attempt += 1
+                continue
+
+            if result.status_code >= 500:
+                if attempt >= self._max_retries:
+                    raise UpstreamServiceError("GitHub API returned a server error.")
+                self._sleep(self._backoff(attempt))
+                attempt += 1
+                continue
+
+            if not allow_redirect and result.status_code in (301, 302, 303, 307, 308):
+                raise UpstreamServiceError("GitHub returned an unexpected redirect.")
+            return result

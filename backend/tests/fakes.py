@@ -9,7 +9,12 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from app.core.exceptions import ForbiddenError, NotFoundError, UpstreamServiceError
-from app.integrations.github_app import InstallationInfo, InstallationToken, RepositoryInfo
+from app.integrations.github_app import (
+    InstallationInfo,
+    InstallationToken,
+    LogDownload,
+    RepositoryInfo,
+)
 from app.integrations.github_oauth import GitHubUserProfile
 
 DEFAULT_PROFILE = GitHubUserProfile(
@@ -58,6 +63,10 @@ class FakeGitHubAppClient:
         self.token_requests: list[int] = []
         self.fail_get_installation: Exception | None = None
         self.fail_list_repositories: Exception | None = None
+        self.workflow_runs: dict[str, list[dict]] = {}
+        self.run_jobs: dict[tuple[str, int, int], list[dict]] = {}
+        self.job_logs: dict[tuple[str, int], bytes | Exception] = {}
+        self.log_downloads: list[tuple[str, int]] = []
 
     def add_installation(
         self,
@@ -113,3 +122,44 @@ class FakeGitHubAppClient:
         if user_token not in self.user_installation_access:
             raise ForbiddenError("GitHub rejected the token for this request.")
         return set(self.user_installation_access[user_token])
+
+    def list_workflow_runs(
+        self, installation_id: int, repository_full_name: str, *, limit: int = 20
+    ) -> list[dict]:
+        if installation_id not in self.installations:
+            raise NotFoundError("GitHub installation not found.")
+        return list(self.workflow_runs.get(repository_full_name, []))[:limit]
+
+    def list_run_jobs(
+        self,
+        installation_id: int,
+        repository_full_name: str,
+        run_id: int,
+        *,
+        run_attempt: int = 1,
+        limit: int = 100,
+    ) -> list[dict]:
+        if installation_id not in self.installations:
+            raise NotFoundError("GitHub installation not found.")
+        key = (repository_full_name, run_id, run_attempt)
+        return list(self.run_jobs.get(key, []))[:limit]
+
+    def download_job_log(
+        self,
+        installation_id: int,
+        repository_full_name: str,
+        job_id: int,
+        *,
+        max_bytes: int,
+    ) -> LogDownload:
+        if installation_id not in self.installations:
+            raise NotFoundError("GitHub installation not found.")
+        self.log_downloads.append((repository_full_name, job_id))
+        entry = self.job_logs.get((repository_full_name, job_id))
+        if entry is None:
+            raise NotFoundError("GitHub job log not found.")
+        if isinstance(entry, Exception):
+            raise entry
+        truncated = len(entry) > max_bytes
+        content = entry[:max_bytes]
+        return LogDownload(content=content, truncated=truncated, content_length=len(entry))

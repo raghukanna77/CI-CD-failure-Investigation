@@ -34,9 +34,17 @@ from app.repositories.github_repositories import get_repository_for_user
 from app.repositories.organizations import get_membership
 from app.security.permissions import role_at_least
 from app.services.auth import authenticate_session
+from app.storage.logs import LogStorage, build_log_storage
 
 DbSession = Annotated[Session, Depends(get_db)]
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
+
+
+def get_log_storage(settings: SettingsDep) -> LogStorage:
+    return build_log_storage(settings)
+
+
+LogStorageDep = Annotated[LogStorage, Depends(get_log_storage)]
 
 
 def get_github_oauth_client(settings: SettingsDep) -> GitHubOAuthClient:

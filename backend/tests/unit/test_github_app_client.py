@@ -359,3 +359,158 @@ def test_suspended_at_is_parsed(rsa_keys: tuple[str, str]) -> None:
 
     info = Harness(handler).client(private_pem).get_installation(42)
     assert info.suspended_at == datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
+
+
+def test_workflow_runs_are_listed_with_token_and_limit(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_x", "expires_at": "2026-01-01T13:00:00Z"})
+        assert request.url.path == "/repos/acme/api/actions/runs"
+        assert request.headers["authorization"] == "Bearer ghs_x"
+        assert request.url.params["page"] == "1"
+        return _json(
+            200,
+            {
+                "total_count": 2,
+                "workflow_runs": [{"id": 1, "name": "CI"}, {"id": 2, "name": "CI"}],
+            },
+        )
+
+    harness = Harness(handler)
+    runs = harness.client(private_pem).list_workflow_runs(42, "acme/api", limit=2)
+
+    assert [run["id"] for run in runs] == [1, 2]
+
+
+def test_workflow_runs_limit_is_bounded(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+    harness = Harness(lambda request, harness: _json(200, {"workflow_runs": []}))
+
+    with pytest.raises(ValueError):
+        harness.client(private_pem).list_workflow_runs(42, "acme/api", limit=101)
+
+
+def test_workflow_runs_404_is_not_found(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_x", "expires_at": "2026-01-01T13:00:00Z"})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    with pytest.raises(NotFoundError):
+        Harness(handler).client(private_pem).list_workflow_runs(42, "acme/missing")
+
+
+def test_run_jobs_use_attempt_endpoint_and_limit(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_x", "expires_at": "2026-01-01T13:00:00Z"})
+        assert request.url.path == "/repos/acme/api/actions/runs/77/attempts/2/jobs"
+        return _json(
+            200,
+            {"total_count": 2, "jobs": [{"id": 10}, {"id": 11}]},
+        )
+
+    harness = Harness(handler)
+    jobs = harness.client(private_pem).list_run_jobs(42, "acme/api", 77, run_attempt=2, limit=1)
+
+    assert [job["id"] for job in jobs] == [10]
+
+
+def test_job_log_follows_redirect_without_forwarding_token(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_secret", "expires_at": "2026-01-01T13:00:00Z"})
+        if request.url.host == "api.github.com":
+            assert request.headers["authorization"] == "Bearer ghs_secret"
+            return httpx.Response(302, headers={"location": "https://objects.example/logs/job-9"})
+        assert request.url.host == "objects.example"
+        assert "authorization" not in request.headers
+        return httpx.Response(200, content=b"line one\nline two\n")
+
+    harness = Harness(handler)
+    result = harness.client(private_pem).download_job_log(42, "acme/api", 9, max_bytes=1024)
+
+    assert result.content == b"line one\nline two\n"
+    assert result.truncated is False
+    assert len(harness.requests) == 3
+
+
+def test_job_log_is_truncated_at_limit(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_x", "expires_at": "2026-01-01T13:00:00Z"})
+        if request.url.host == "api.github.com":
+            return httpx.Response(302, headers={"location": "https://objects.example/logs/job-9"})
+        return httpx.Response(200, content=b"a" * 100)
+
+    result = Harness(handler).client(private_pem).download_job_log(42, "acme/api", 9, max_bytes=10)
+
+    assert result.content == b"a" * 10
+    assert result.truncated is True
+
+
+def test_job_log_rejects_non_https_redirect(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_x", "expires_at": "2026-01-01T13:00:00Z"})
+        return httpx.Response(302, headers={"location": "http://evil.example/log"})
+
+    with pytest.raises(UpstreamServiceError):
+        Harness(handler).client(private_pem).download_job_log(42, "acme/api", 9, max_bytes=1024)
+
+
+def test_job_log_404_is_not_found(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_x", "expires_at": "2026-01-01T13:00:00Z"})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    with pytest.raises(NotFoundError):
+        Harness(handler).client(private_pem).download_job_log(42, "acme/api", 9, max_bytes=1024)
+
+
+def test_job_log_server_error_is_retried(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_x", "expires_at": "2026-01-01T13:00:00Z"})
+        if request.url.host == "objects.example":
+            return httpx.Response(200, content=b"ok")
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(500, text="boom")
+        return httpx.Response(302, headers={"location": "https://objects.example/log"})
+
+    harness = Harness(handler)
+    result = harness.client(private_pem).download_job_log(42, "acme/api", 9, max_bytes=1024)
+
+    assert result.content == b"ok"
+    assert harness.sleeps == [0.5]
+
+
+def test_invalid_repository_name_is_rejected(rsa_keys: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keys
+
+    def handler(request: httpx.Request, harness: Harness) -> httpx.Response:
+        if request.method == "POST":
+            return _json(201, {"token": "ghs_x", "expires_at": "2026-01-01T13:00:00Z"})
+        raise AssertionError("should not call GitHub")
+
+    with pytest.raises(UpstreamServiceError):
+        Harness(handler).client(private_pem).list_workflow_runs(42, "bad/name/extra")

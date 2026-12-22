@@ -12,7 +12,7 @@ Last updated: 2026-12-22
 | 3 | Authentication & authorization (OAuth, sessions, RBAC) | **Complete** |
 | 4 | GitHub App integration | **Complete** |
 | 5 | Webhook ingestion | **Complete** |
-| 6 | Workflow & log retrieval, storage, redaction | In progress |
+| 6 | Workflow & log retrieval, storage, redaction | **Complete** |
 | 7 | Log normalization & parsing | Not started |
 | 8 | Failure classification | Not started |
 | 9 | Historical comparison | Not started |
@@ -340,6 +340,94 @@ uvx bandit -q -r app          -> no issues
 - Payloads of ignored events are stored verbatim in `webhook_deliveries` until
   retention jobs exist.
 
+## Phase 6 - workflow and log retrieval, storage and redaction (complete)
+
+### Implemented
+
+- Settings: `LOG_STORAGE_BACKEND` (`local`/`s3`), `LOG_STORAGE_LOCAL_ROOT`,
+  `LOG_MAX_BYTES` (20 MB), `LOG_MAX_LINES` (200k), `LOG_RESPONSE_MAX_BYTES`
+  (1 MB), `LOG_RETENTION_DAYS` (30), `LOG_FETCH_MAX_JOBS_PER_RUN` (10),
+  `LOG_SYNC_MAX_RUNS` (20), and optional `LOG_S3_*` (bucket required for `s3`,
+  HTTPS-or-loopback endpoint, `SecretStr` credentials, SSE AES256 default).
+  Added optional dependency extra `s3` (`boto3`), lazily imported.
+- `app/security/redaction.py` (`REDACTION_VERSION = "1"`):
+  - strips ANSI CSI/OSC sequences, C0/DEL control bytes (except `\n`/`\t`),
+    normalises `\r\n`/`\r`, removes bidi and zero-width characters;
+  - redacts GitHub classic/fine-grained/installation tokens, AWS access keys,
+    Slack/Stripe/Google/npm/PyPI tokens, JWTs, private-key blocks,
+    `Authorization:`/`Bearer`, credential assignments (`*_PASSWORD=`,
+    `*_TOKEN=`, `*_SECRET=`, `*_API_KEY=`, ...), URL userinfo and Docker
+    `auth` fields; idempotent placeholders;
+  - optional line-limit truncation with marker and `truncated` flag.
+- `app/storage/logs.py`: `LogStorage` protocol; `LocalLogStorage` (validated
+  server-generated keys, root resolution, traversal/symlink-escape rejection,
+  atomic `0600` temp file + `fsync` + rename); `S3LogStorage` (prefix, SSE
+  AES256 default, body close, fake-client tested); `build_log_storage`.
+- `app/integrations/github_app.py`: bounded `list_workflow_runs`,
+  `list_run_jobs` (attempt-scoped), and `download_job_log` (streaming byte cap,
+  retry/rate-limit handling, redirect followed **without** the Authorization
+  header, HTTPS-only redirect). Existing repository pagination now maps GitHub
+  `404` to `NotFoundError` and supports bounded item limits.
+- `app/services/workflow_ingestion.py`: shared idempotent upsert helpers for
+  runs/jobs/steps, reused by webhooks and pull sync.
+- `app/services/workflow_logs.py`: `sync_repository_runs`,
+  `fetch_job_log`, `fetch_run_logs` (failed completed jobs, per-job failure
+  isolation), `read_job_log` (expiry `410`, response byte cap), and
+  `purge_expired_logs` (storage delete failure keeps row for retry).
+  Suspended installations return `409`. Oversized/truncated downloads raise
+  `413 log_too_large` and store nothing.
+- `app/repositories/workflows.py` + `app/api/v1/workflows.py`:
+  - `GET /repositories/{id}/runs` (bounded, optional `conclusion`),
+  - `GET /repositories/{id}/runs/{run_id}` (jobs/steps/log metadata),
+  - `GET /repositories/{id}/jobs/{job_id}/log` (redacted JSON content),
+  - `POST /repositories/{id}/runs/sync` (developer),
+  - `POST /repositories/{id}/runs/{run_id}/logs` (developer, `force`),
+  - `POST /repositories/{id}/jobs/{job_id}/log` (developer, `force`).
+  Cross-tenant repository/run/job lookups return `404`; `storage_key` is never
+  returned; raw logs never enter PostgreSQL.
+- No migration needed: `workflow_logs` already existed from Phase 2.
+
+### Tests
+
+- `tests/unit/test_redaction.py` (8): ten token shapes, private-key block,
+  assignments/headers/URLs/Docker auth, idempotence, ANSI/OSC/control/bidi
+  stripping, line truncation, benign text.
+- `tests/unit/test_log_storage.py` (10): local round-trip/`0600`, traversal and
+  symlink escape, missing file, key validation, S3 prefix/SSE/body close,
+  failure mapping, backend config validation.
+- `tests/unit/test_github_app_client.py` (10 new): run/job listing and bounds,
+  `404` mapping, redirect without token forwarding, download truncation,
+  non-HTTPS redirect rejection, retry.
+- `tests/integration/test_workflows_api.py` (21): auth/RBAC, cross-tenant
+  `404`s, run sync/attempt filtering/malformed payload/suspended installation,
+  redaction before storage and on read, idempotent/forced fetch, oversized
+  rejection with no artifact, failed-job selection and failure counting,
+  expired log `410`, response cap, line limit, retention purge.
+- Full suite: **277 passed** with `TEST_DATABASE_URL` set.
+
+### Verification
+
+```text
+uv run ruff format app tests  -> 6 files reformatted (then clean)
+uv run ruff check app tests   -> All checks passed!
+uv run mypy app               -> Success: no issues found in 68 source files
+uv run pytest                 -> 277 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit -> No known vulnerabilities found
+uvx bandit -r app             -> 0 issues, 0 files skipped
+```
+
+### Not done in Phase 6 (tracked)
+
+- Real GitHub App credentials are not configured; retrieval is verified with
+  fakes and in-memory HTTP transports.
+- Live S3/MinIO verification is pending (adapter tested with a fake client);
+  container/deployment wiring arrives in Phase 17.
+- Expired-log purge exists as a service function but is not scheduled until
+  Celery/Redis workers arrive in Phase 11.
+- Redaction is pattern-based and best-effort; unknown/bespoke secret formats can
+  be missed (documented in threat model T10). Log parsing/normalisation is
+  Phase 7; safe frontend rendering is Phase 12.
+
 ## Security integration
 
 ### Threat model
@@ -347,10 +435,14 @@ uvx bandit -q -r app          -> no issues
 `docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register.
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T08 (secret
-leakage via logs/errors), T11 (tokens never exposed), T12 (health payload
-disclosure), T16 (SQL injection by construction), T22 (installation
-hijacking); T09 partial (org/repo done); T15 partial (body caps + webhook HMAC;
-rate limiting planned Phase 11/15).
+leakage via logs/errors), T10 (pattern-based log secret redaction before
+storage), T11 (tokens never exposed), T12 (health payload disclosure), T16 (SQL
+injection by construction), T22 (installation hijacking); T06 partial (backend
+ANSI/control stripping; frontend rendering pending); T09 partial (org/repo and
+run/job/log endpoints done; investigations pending); T13 partial (ingestion
+size/line/fan-out caps; worker limits pending); T14 mitigated by design (no
+archive extraction; local storage path guards); T15 partial (body caps + webhook
+HMAC; rate limiting planned Phase 11/15).
 
 ### Baseline scans
 
@@ -385,37 +477,38 @@ results: 0
 | No rate limiting | Not publicly exposed | Phase 11/15 |
 | Webhook processing is synchronous | Acceptable at current volume; queue arrives with Celery | Phase 11 |
 | Installation token cache is per process | One token per worker; acceptable single process | Phase 11/17 |
-| Log storage backend not chosen | Needed only when fetching logs | Phase 6 |
+| S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
+| Expired-log purge not scheduled | Service function exists; no worker yet | Phase 11 |
+| Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
+| Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
 
 ## Outstanding decisions
 
-1. **Log storage backend** - local filesystem for development, S3-compatible in
-   production (Phase 6).
+1. **Log storage backend** - **decided**: local filesystem for development,
+   S3-compatible object storage in production (`LOG_STORAGE_BACKEND=s3`).
 2. **Session/auth strategy** - **decided**: server-side opaque sessions
    (revocable, hashed at rest) + GitHub OAuth; GitHub user tokens encrypted at
    rest, never in browser storage.
 3. **Celery topology** - one queue vs queues per task class (Phase 11).
 4. **LLM provider adapter** - optional; deterministic engine authoritative
    (Phase 10+).
-5. **Retention defaults** - confirm before enabling deletion jobs (Phase 6).
+5. **Retention defaults** - **decided**: 30 days (`LOG_RETENTION_DAYS`),
+   configurable; purge scheduling is enabled with workers in Phase 11.
 
 ## Next implementation task
 
-**Phase 6 - Workflow and log retrieval, storage and redaction**:
+**Phase 7 - Log normalization and parsing**:
 
-1. Decide and implement the log storage backend (local filesystem abstraction
-   for development, S3-compatible in production); raw logs never in PostgreSQL,
-   only `workflow_logs` metadata with storage key, size, SHA-256, redaction
-   version and expiry.
-2. GitHub App client: fetch workflow runs/jobs/steps for a repository
-   (paginated, bounded), download job logs with bounded size/streaming and
-   retry/rate-limit handling; installation token stays server-side.
-3. Redaction module: redact known secret formats (GitHub tokens, AWS keys,
-   Slack tokens, private-key blocks, `Authorization:` headers, `*_PASSWORD=`),
-   strip ANSI/control sequences, record `redaction_version`; redact before
-   storage; document pattern-based limitations.
-4. API endpoints (tenant-scoped RBAC) to list workflow runs/jobs and fetch
-   stored/redacted log metadata/content with size caps and no raw storage keys.
-5. Tests: redaction fixtures with secret shapes, ANSI stripping, oversized log
-   rejection, storage abstraction, cross-tenant 404s, GitHub client pagination
-   and errors. Update threat model T06/T10/T13/T14 and progress docs.
+1. Parse stored redacted logs deterministically (no LLM): normalise line
+   endings/timestamps, recognise GitHub Actions markers (`##[group]`,
+   `##[error]`, `##[warning]`, command echo lines), associate lines with jobs and
+   steps where available.
+2. Extract structured failure signals: failing test names, compiler/build
+   errors, command exit codes, stack-trace frames, timeout/OOM/network/auth
+   indicators; keep original line references as evidence anchors.
+3. Keep parsing bounded (line/byte caps, no regex catastrophic backtracking),
+   treat all log text as untrusted data, and decide what to persist (parsed
+   segments/excerpts) without putting raw logs in PostgreSQL.
+4. Tests with fixture logs (pytest, npm, Docker build, compile error, timeout,
+   OOM, cancellation, truncated/malformed logs) and adversarial inputs.
+5. Update threat model (T06/T19), progress docs and changelog.

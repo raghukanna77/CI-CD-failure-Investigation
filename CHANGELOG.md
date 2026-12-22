@@ -42,10 +42,21 @@ versioning follows [Semantic Versioning](https://semver.org/).
   delivery-ID idempotency, transaction-safe handling, and event handlers for
   `installation`, `installation_repositories`, `workflow_run`, `workflow_job`
   and `ping`; unknown events recorded as ignored.
-- Unit and integration tests (228 passing with a real test database),
+- Workflow run/job/step retrieval: pull sync from GitHub
+  (`POST /repositories/{id}/runs/sync`), tenant-scoped run list/detail endpoints
+  with bounded pagination, shared idempotent ingestion with webhooks, and
+  `404` mapping for missing GitHub resources.
+- Log retrieval, storage and redaction: bounded streaming job log download
+  (redirect followed without forwarding the installation token, HTTPS-only
+  redirect), ANSI/control/bidi stripping, pattern-based secret redaction before
+  storage with `redaction_version`, local (`0600`, atomic) and S3-compatible
+  storage backends, SHA-256/size/expiry metadata in PostgreSQL, redacted log
+  read endpoint with response cap and expiry handling, oversized log rejection,
+  per-run failed-job log fetching and retention purge service.
+- Unit and integration tests (277 passing with a real test database),
   including schema constraint, cascade, tenant-isolation, auth, RBAC,
-  GitHub App, webhook signature/ingestion, HTTP client, crypto and OpenAPI
-  secret-schema tests.
+  GitHub App, webhook signature/ingestion, HTTP client, crypto, redaction,
+  log storage, workflow API and OpenAPI secret-schema tests.
 - Docker Compose PostgreSQL 16 service bound to loopback.
 - Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
 - Architecture overview, database design, ADRs, threat model and skill
@@ -68,11 +79,19 @@ versioning follows [Semantic Versioning](https://semver.org/).
   and constant-time comparison; missing/wrong signatures return `401`, and the
   endpoint never logs secrets, signatures or payloads; non-finite JSON numbers
   are rejected.
+- Logs are sanitised and redacted before storage; oversized downloads are
+  rejected, response content is capped, storage keys are server-generated and
+  never returned, local storage rejects path traversal/symlink escape, and
+  stored log reads return `410` after expiry. Secret detection is
+  pattern-based and documented as best-effort.
 - **Open:** CSRF token for browser mutations, rate limiting, CI scanning and
   container images; tracked in `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 
-- No log retrieval/storage, investigation engine, workers or frontend yet.
+- No log normalisation/parsing, investigation engine, workers or frontend yet.
 - Webhook processing is synchronous and does not enqueue investigations until
   Celery/Redis arrive in Phase 11.
+- S3 storage is verified with a fake client only; live object-storage testing
+  and deployment wiring arrive in Phase 17. Expired-log purge is a service
+  function until worker scheduling exists.

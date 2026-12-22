@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -107,7 +108,7 @@ def db_factory() -> Iterator[sessionmaker[Session]]:
 
 
 @pytest.fixture
-def api_settings() -> Settings:
+def api_settings(tmp_path: Path) -> Settings:
     return Settings(
         _env_file=None,
         environment="test",
@@ -122,6 +123,7 @@ def api_settings() -> Settings:
         github_app_private_key=TEST_GITHUB_APP_PRIVATE_KEY,
         github_api_base_url="https://api.github.com",
         github_webhook_secret="test-webhook-secret",
+        log_storage_local_root=tmp_path / "logs",
         log_level="INFO",
     )
 

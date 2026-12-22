@@ -112,10 +112,10 @@ would turn a short database outage into a crash loop.
 | Not built | Why | Revisit |
 |---|---|---|
 | Async SQLAlchemy | Sync sessions run in FastAPI's threadpool; async adds test and reasoning complexity with no current benefit. | When concurrent log downloads dominate |
-| Redis / Celery | Nothing is long-running yet. | Phase 5 (webhook ingestion) |
+| Redis / Celery | Nothing is long-running yet. | Phase 11 (webhook/log workers) |
 | Repository base class | No aggregate exists to justify it. | Phase 3 |
-| `/metrics` | Observability is added when there is something meaningful to measure. | Phase 9-10 |
-| Request-ID middleware | Useful, but not required by any current consumer. | Phase 5 |
+| `/metrics` | Observability is added when there is something meaningful to measure. | Phase 16 |
+| Request-ID middleware | Useful, but not required by any current consumer. | Implemented Phase 1 |
 
 ## Scaling path (future)
 

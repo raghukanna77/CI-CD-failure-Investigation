@@ -102,3 +102,20 @@ class GitHubAppNotConfiguredError(ServiceUnavailableError):
 class DatabaseUnavailableError(ServiceUnavailableError):
     code = "database_unavailable"
     message = "The database is not reachable."
+
+
+class LogStorageError(ServiceUnavailableError):
+    code = "log_storage_unavailable"
+    message = "Stored logs are temporarily unavailable."
+
+
+class LogTooLargeError(AppError):
+    status_code = 413
+    code = "log_too_large"
+    message = "The job log exceeds the configured size limit."
+
+
+class LogExpiredError(AppError):
+    status_code = 410
+    code = "log_expired"
+    message = "The stored log has expired."

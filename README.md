@@ -5,9 +5,12 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phase 1 (backend foundation) complete.** GitHub integration, the
-> investigation engine, background workers and the frontend are not implemented
-> yet. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> **Status: Phases 0-6 complete.** Backend foundation, database schema, GitHub
+> OAuth sessions/RBAC, GitHub App integration, webhook ingestion, and workflow
+> run/job retrieval with redacted log storage are implemented and tested.
+> Log parsing, the investigation engine, background workers, the frontend and
+> deployment are not implemented yet. See
+> [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -31,10 +34,12 @@ ci-failure-investigator/
 │   │   ├── api/            # HTTP layer: routers + exception handlers
 │   │   ├── core/           # config, logging, exceptions, dependencies
 │   │   ├── db/             # declarative base, engine/session factories
-│   │   ├── models/         # SQLAlchemy models (Phase 3)
-│   │   ├── repositories/   # query objects (Phase 3)
+│   │   ├── models/         # SQLAlchemy models
+│   │   ├── repositories/   # tenant-scoped queries
 │   │   ├── schemas/        # Pydantic request/response contracts
+│   │   ├── security/       # tokens, crypto, webhook HMAC, log redaction
 │   │   ├── services/       # use-case logic
+│   │   ├── storage/        # local / S3-compatible log storage
 │   │   └── main.py         # application factory / composition root
 │   ├── alembic/            # migrations
 │   └── tests/              # unit + integration
@@ -44,7 +49,7 @@ ci-failure-investigator/
 └── .env.example
 ```
 
-The frontend (`frontend/`) is added in Phase 2.
+The frontend (`frontend/`) is added in Phase 12.
 
 ## Prerequisites
 
@@ -52,7 +57,8 @@ The frontend (`frontend/`) is added in Phase 2.
 - Docker Desktop (or any Docker engine with Compose v2)
 - Git
 
-`gh` (GitHub CLI) is **not** required yet; it becomes useful in Phase 4.
+`gh` (GitHub CLI) is optional; it is only useful when creating the GitHub App
+and OAuth App described in `.env.example`.
 
 ## Local setup
 
@@ -76,7 +82,7 @@ uv sync
 
 # 4. Apply migrations
 uv run alembic upgrade head
-uv run alembic current     # -> 0001_baseline (head)
+uv run alembic current     # -> d72dbc5f7c30 (head)
 
 # 5. Run the API
 uv run uvicorn app.main:app --reload --port 8000
@@ -100,20 +106,39 @@ project-root `.env` (a `backend/.env` overrides it). Nothing is hardcoded.
 | `DB_POOL_SIZE` | no | `5` | SQLAlchemy pool size (1-50). |
 | `DB_MAX_OVERFLOW` | no | `10` | Extra connections above the pool (0-100). |
 | `DB_POOL_TIMEOUT_SECONDS` | no | `30` | Seconds to wait for a free connection. |
+| `LOG_STORAGE_BACKEND` | no | `local` | `local` filesystem or `s3` (requires the optional `s3` extra / `boto3`). |
+| `LOG_STORAGE_LOCAL_ROOT` | no | `var/logs` | Root directory for local log artifacts (redacted, mode `0600`). |
+| `LOG_MAX_BYTES` | no | `20000000` | Maximum downloaded log size; oversized logs are rejected. |
+| `LOG_MAX_LINES` | no | `200000` | Maximum retained log lines before truncation. |
+| `LOG_RESPONSE_MAX_BYTES` | no | `1000000` | Maximum log bytes returned by the read endpoint. |
+| `LOG_RETENTION_DAYS` | no | `30` | Expiry written to each stored log's metadata. |
+
+GitHub OAuth, GitHub App, webhook and S3 settings are documented with defaults
+and comments in [.env.example](.env.example) and
+[docs/security/SECURITY_ARCHITECTURE.md](docs/security/SECURITY_ARCHITECTURE.md).
 
 `DATABASE_URL` is stored as a `SecretStr`; it never appears in `repr()`,
 `str()`, validation errors, or HTTP responses.
 
-## Endpoints (Phase 1)
+## Endpoints
 
 | Method | Path | Meaning |
 |---|---|---|
 | `GET` | `/health` | Liveness. Does not touch the database. |
 | `GET` | `/health/ready` | Readiness. `200` when PostgreSQL answers, `503` otherwise. |
-| `GET` | `/docs` | Swagger UI |
+| `GET` | `/docs` | Swagger UI (disabled in production unless `DOCS_ENABLED=true`) |
 | `GET` | `/openapi.json` | OpenAPI schema |
+| `*` | `/api/v1/auth/*` | GitHub OAuth login, callback, logout, current session |
+| `*` | `/api/v1/organizations/*` | Organisations, members, repositories, GitHub installations |
+| `GET/PATCH` | `/api/v1/repositories/{id}` | Repository read / monitoring toggle |
+| `GET` | `/api/v1/repositories/{id}/runs[/{run_id}]` | Workflow runs, jobs, steps, log metadata |
+| `POST` | `/api/v1/repositories/{id}/runs/sync` | Pull recent runs/jobs from GitHub |
+| `POST` | `/api/v1/repositories/{id}/runs/{run_id}/logs` | Fetch failed-job logs for a run |
+| `GET/POST` | `/api/v1/repositories/{id}/jobs/{job_id}/log` | Read redacted log / fetch from GitHub |
+| `POST` | `/api/v1/webhooks/github` | HMAC-verified GitHub webhook receiver |
 
 Errors use one envelope: `{"error": {"code": "...", "message": "...", "details": [...]}}`.
+Full API documentation is produced in Phase 13.
 
 ## Database
 
@@ -126,25 +151,30 @@ uv run alembic revision --autogenerate -m "describe change"
 uv run alembic downgrade -1
 ```
 
-No business tables exist yet. `0001_baseline` is intentionally empty; it proves
-the migration pipeline works. Schema changes are **never** applied by
-`Base.metadata.create_all()` at runtime.
+The core domain schema (18 tables) is created by
+`35845be52e60_add_core_domain_schema`; later migrations add auth sessions and
+GitHub App linking columns (current head `d72dbc5f7c30`). Schema changes are
+**never** applied by `Base.metadata.create_all()` at runtime.
 
 ## Tests
 
 ```bash
 cd backend
 
-# Fast suite: no database required
+# Fast suite: database-backed tests are skipped without TEST_DATABASE_URL
 uv run pytest
 
-# Include the real-PostgreSQL tests
+# Include the real-PostgreSQL tests (create a separate cifi_test database;
+# the suite truncates its tables, so never point TEST_DATABASE_URL at dev data)
 set -a && . ../.env && set +a
-TEST_DATABASE_URL="$DATABASE_URL" uv run pytest -v
+export TEST_DATABASE_URL="${DATABASE_URL%/*}/cifi_test"
+uv run pytest
 
 # Quality gates
-uv run ruff check .
+uv run ruff check app tests
 uv run mypy app
+uv run --with pip-audit pip-audit
+uvx bandit -r app
 ```
 
 ## Troubleshooting

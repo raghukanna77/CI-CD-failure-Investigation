@@ -16,6 +16,9 @@ dependencies = [
     "httpx>=0.28,<1.0",
 ]
 
+[project.optional-dependencies]
+s3 = ["boto3>=1.35,<2.0"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.0.3,<10.0",

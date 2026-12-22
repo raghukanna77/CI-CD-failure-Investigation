@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.2
+- **Version:** 1.3
 - **Date:** 2026-12-22
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 5
-  and the planned Phase 6-17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 6
+  and the planned Phase 7-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,37 +11,43 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 5)
+### Implemented today (through Phase 6)
 
 ```
 Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
-                               │
+                               │                        └─ log metadata only
                                ├── /health, /health/ready
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
                                ├── /api/v1/organizations/*, /api/v1/repositories/*
+                               ├── /api/v1/repositories/*/runs, /jobs, /log
                                ├── /api/v1/github/*, /api/v1/organizations/*/github/*
                                └── /api/v1/webhooks/github (HMAC-SHA256 verified)
                                         │
                                         └──HTTPS──> GitHub REST API (App JWT / installation token)
+                                                         └─ job logs ─> redact ─> log storage (local/S3)
 GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 ```
 
 - One backend process, modular monolith. GitHub OAuth login with server-side
   sessions; organisation-scoped RBAC; GitHub App installation linking and
   repository metadata sync; verified webhook ingestion of installation,
-  repository, workflow run and workflow job events.
+  repository, workflow run and workflow job events; pull-based run sync and
+  bounded job log retrieval with redaction before storage.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
-  (`docker-compose.yml`).
+  (`docker-compose.yml`). Log bodies live in local filesystem storage
+  (development) or S3-compatible object storage; PostgreSQL holds metadata and
+  server-generated storage keys only.
 - Configuration comes from environment variables / `.env`
   (`backend/app/core/config.py`); secrets use `SecretStr`.
 - Tests: `backend/tests/`.
 
 ### Planned (not built)
 
-- React frontend (Phase 12).
-- Log retrieval, sanitisation and storage (Phase 6-7).
+- Log normalisation/parsing (Phase 7).
 - Investigation engine, evidence graph, optional LLM adapter (Phase 8-10).
-- Celery + Redis workers (Phase 11); investigation enqueue on webhook events.
+- Celery + Redis workers (Phase 11); investigation enqueue on webhook events and
+  scheduled log retention.
+- React frontend (Phase 12).
 - Application containers (Phase 17).
 
 Threats below cover both what exists and what is about to be built, because
@@ -76,7 +82,7 @@ security decisions made in Phase 3-6 are expensive to reverse.
 | B5 | Backend → Celery workers | Redis broker (planned) | Not built |
 | B6 | Backend → GitHub API | HTTPS + App JWT (RS256, 9 min) / cached installation token | Implemented |
 | B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 over raw body; delivery ID idempotency; 1 MB body cap | Implemented (rate limiting planned) |
-| B8 | GitHub logs → parser | Untrusted bytes (planned) | Not built |
+| B8 | GitHub logs → redaction/storage/parser | Untrusted bytes; bounded download, control-sequence stripping and secret redaction before storage | Implemented Phase 6 (parser Phase 7) |
 | B9 | Containers → host | Docker isolation | Partial (Postgres only; no app image yet) |
 
 ## 4. Attacker capabilities
@@ -197,7 +203,17 @@ Planned / Accepted.
   frontend renders as text (no `dangerouslySetInnerHTML`); CSP.
 - **Verification test:** fixture log with `\x1b[2J`, `<script>`, OSC 8 hyperlinks
   → output contains no control bytes or markup.
-- **Status:** **Planned — Phase 6 (parser) and Phase 8 (renderer).**
+- **Status:** **Partial — Phase 6 backend implemented.** `app/security/redaction.py`
+  strips ANSI CSI/OSC sequences, C0/DEL control bytes, carriage returns and
+  bidi/zero-width format characters before storage; logs are stored as plain
+  text and returned as JSON string content (never HTML). Markup such as
+  `<script>` is kept as literal text, so the frontend must render it as text
+  (no `dangerouslySetInnerHTML`) and CSP remains enforced. Tests:
+  `tests/unit/test_redaction.py` (`test_ansi_and_control_sequences_are_removed`,
+  `test_sanitize_log_strips_then_redacts_and_versions_result`) and
+  `tests/integration/test_workflows_api.py`
+  (`test_fetch_job_log_redacts_before_storage_and_reads_back`). Frontend
+  rendering and Phase 7 normalisation are still pending.
 
 ### T07 — No audit trail for investigations (Repudiation) — Medium
 
@@ -242,9 +258,11 @@ Planned / Accepted.
   tests with two tenants.
 - **Verification test:** `tests/security/test_tenant_isolation.py` (planned)
   asserts 404 for every cross-tenant object type.
-- **Status:** **Partial — Phase 3.** Implemented and tested for organization,
-  member and repository endpoints (`test_authorization.py`); planned for
-  workflow run and investigation endpoints (Phase 5+).
+- **Status:** **Partial — Phase 3/6.** Implemented and tested for organization,
+  member and repository endpoints (`test_authorization.py`); Phase 6 adds
+  tenant-scoped run, job and stored-log endpoints (`tests/integration/
+  test_workflows_api.py`: cross-tenant run/job/log lookups return `404`). Planned
+  for investigation endpoints (Phase 10/11).
 
 ### T10 — Secrets embedded in CI logs (Information disclosure) — High
 
@@ -258,7 +276,20 @@ Planned / Accepted.
   best-effort and document limits.
 - **Verification test:** malicious log fixture with 10 secret shapes → none
   present in stored artifact or API response; detection limitations documented.
-- **Status:** **Planned — Phase 6.**
+- **Status:** **Implemented (pattern-based) — Phase 6.** Redaction runs in memory
+  before storage (`app/security/redaction.py`, `REDACTION_VERSION = "1"`):
+  GitHub classic/fine-grained/installation tokens, AWS access keys, Slack
+  tokens, Stripe keys, Google API keys, npm/PyPI tokens, JWTs, private-key
+  blocks, `Authorization:`/`Bearer` headers, credential assignments
+  (`*_PASSWORD=`, `*_TOKEN=`, `*_SECRET=`, `*_API_KEY=`, ...), URL userinfo and
+  Docker `auth` fields. The stored artifact and API response contain only
+  placeholders (`[REDACTED:<kind>]`), and `workflow_logs.redaction_version`
+  records the ruleset version. Tests: `tests/unit/test_redaction.py` (10 token
+  shapes, private key blocks, assignments/headers/URLs, idempotence) and
+  `tests/integration/test_workflows_api.py` (stored file and API response are
+  redacted). **Limitation:** detection is pattern-based and best-effort; it can
+  miss bespoke secret formats or encoded values. Logs are never sent to an LLM
+  without redaction, and the deterministic engine is authoritative.
 
 ### T11 — Installation token exposed to the browser (Information disclosure) — High
 
@@ -323,7 +354,20 @@ Planned / Accepted.
   artifacts with a recorded reason.
 - **Verification test:** fixture above the limit → rejected, task marked failed
   with reason, no OOM.
-- **Status:** **Planned — Phase 6/9.**
+- **Status:** **Partial — Phase 6 (ingestion bounds); Phase 11 worker limits.**
+  Implemented: `LOG_MAX_BYTES` (default 20 MB) enforced while streaming the
+  GitHub download; a truncated/oversized artifact is rejected with
+  `413 log_too_large` and never stored; `LOG_MAX_LINES` truncates and marks
+  `is_truncated`; `LOG_FETCH_MAX_JOBS_PER_RUN` and `LOG_SYNC_MAX_RUNS` bound
+  fan-out; `LOG_RESPONSE_MAX_BYTES` caps API responses with
+  `content_truncated`. Tests: `tests/unit/test_github_app_client.py`
+  (`test_job_log_is_truncated_at_limit`),
+  `tests/integration/test_workflows_api.py`
+  (`test_fetch_job_log_rejects_oversized_download`,
+  `test_service_rejects_oversized_log_without_writing`,
+  `test_line_limit_marks_stored_log_truncated`,
+  `test_log_response_is_bounded_and_marks_truncation`). Per-task time limits and
+  queue bounds arrive with Celery in Phase 11.
 
 ### T14 — Archive bomb / zip slip (Denial of service / path traversal) — High
 
@@ -336,7 +380,12 @@ Planned / Accepted.
   uncompressed size and file count, reject symlinks.
 - **Verification test:** `tests/security/test_archive_security.py` with
   traversal and bomb fixtures.
-- **Status:** **Planned — Phase 6.**
+- **Status:** **Mitigated by design — Phase 6 (no archive extraction).** GitHub
+  job logs are fetched as plain text from the logs redirect, not as archives, so
+  no zip/tar extraction exists. Local log storage uses server-generated keys,
+  validates them, resolves paths under the configured root and rejects
+  traversal and symlink escape (`tests/unit/test_log_storage.py`). If archive
+  ingestion is ever added, the traversal/bomb controls above become mandatory.
 
 ### T15 — Abuse of unauthenticated expensive endpoints (Denial of service) — Medium
 
@@ -459,7 +508,7 @@ Planned / Accepted.
 | Installation tokens cached per process | Multi-worker deployments mint one token per worker; unlink removes local rows but GitHub token expires on its TTL | Phase 11/17 |
 | Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
 | No TLS to PostgreSQL locally | Loopback only | Phase 17 |
-| Secret detection is pattern-based | Will miss unknown formats | Phase 6, documented |
+| Secret detection is pattern-based | Misses bespoke/encoded secrets; documented in T10 | Revisit with ruleset version bumps |
 | No audit trail for investigations | No investigations exist yet | Phase 7/11 |
 | `pytest` Starlette/httpx deprecation warning | Test tooling only, no runtime impact | Upstream `httpx2` support |
 
@@ -474,15 +523,15 @@ Planned / Accepted.
 | T22 | Installation hijacking | High | **Implemented** | 4 |
 | T21 | CSRF on cookie mutations | Medium | Partial (SameSite=Lax) | 12 |
 | T08 | Secret leakage via logs/errors | High | **Implemented** | 1 |
-| T10 | Secrets in CI logs | High | Planned | 6 |
+| T10 | Secrets in CI logs | High | **Implemented** (pattern-based) | 6 |
 | T11 | Token exposed to browser | High | **Implemented** | 4 |
-| T13 | Unbounded log processing | High | Planned | 6/9 |
-| T14 | Archive bomb / zip slip | High | Planned | 6 |
+| T13 | Unbounded log processing | High | Partial (ingestion bounds) | 6/11 |
+| T14 | Archive bomb / zip slip | High | Mitigated by design (no archives) | 6 |
 | T17 | Supply-chain compromise | High | Partial | 2/10 |
 | T19 | Prompt injection | High | Planned | 7 |
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
-| T06 | Log/terminal injection | Medium | Planned | 6/8 |
+| T06 | Log/terminal injection | Medium | Partial (backend strip; frontend pending) | 6/8 |
 | T07 | Missing audit trail | Medium | Partial | 3/7 |
 | T15 | Unauthenticated DoS | Medium | Partial (body cap, webhook HMAC) | 11/15 |
 | T16 | SQL injection | Medium | Implemented by construction | - |

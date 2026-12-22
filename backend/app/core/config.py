@@ -95,6 +95,27 @@ class Settings(BaseSettings):
     github_webhook_secret: SecretStr | None = None
     webhook_max_body_bytes: int = Field(default=1_000_000, ge=1024, le=10_000_000)
 
+    # Log storage. Raw logs never enter PostgreSQL; only metadata and a
+    # server-generated storage key are stored there.
+    log_storage_backend: Literal["local", "s3"] = "local"
+    log_storage_local_root: Path = PROJECT_ROOT / "var" / "logs"
+    log_max_bytes: int = Field(default=20_000_000, ge=1024, le=200_000_000)
+    log_max_lines: int = Field(default=200_000, ge=100, le=2_000_000)
+    log_response_max_bytes: int = Field(default=1_000_000, ge=1024, le=20_000_000)
+    log_retention_days: int = Field(default=30, ge=1, le=3650)
+    log_fetch_max_jobs_per_run: int = Field(default=10, ge=1, le=100)
+    log_sync_max_runs: int = Field(default=20, ge=1, le=100)
+
+    # S3-compatible object storage (AWS S3, MinIO, Cloudflare R2, ...).
+    log_s3_bucket: str | None = None
+    log_s3_prefix: str = "logs"
+    log_s3_region: str | None = None
+    log_s3_endpoint_url: str | None = None
+    log_s3_access_key_id: str | None = None
+    log_s3_secret_access_key: SecretStr | None = None
+    log_s3_use_ssl: bool = True
+    log_s3_server_side_encryption: bool = True
+
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
@@ -212,6 +233,19 @@ class Settings(BaseSettings):
         if self.is_production and self.github_app_configured and not self.webhook_configured:
             raise ValueError(
                 "GITHUB_WEBHOOK_SECRET is required when the GitHub App is configured in production"
+            )
+        if self.log_storage_backend == "s3":
+            if not self.log_s3_bucket:
+                raise ValueError("LOG_S3_BUCKET is required when LOG_STORAGE_BACKEND=s3")
+            if self.log_s3_endpoint_url and not self.log_s3_endpoint_url.startswith(
+                ("https://", "http://127.0.0.1", "http://localhost")
+            ):
+                raise ValueError(
+                    "LOG_S3_ENDPOINT_URL must use HTTPS (or loopback for local object storage)"
+                )
+        if bool(self.log_s3_access_key_id) != bool(self.log_s3_secret_access_key):
+            raise ValueError(
+                "LOG_S3_ACCESS_KEY_ID and LOG_S3_SECRET_ACCESS_KEY must be set together"
             )
         return self
 

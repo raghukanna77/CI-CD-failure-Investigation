@@ -1,9 +1,10 @@
 # Security architecture
 
-- **Version:** 1.1
+- **Version:** 1.2
 - **Date:** 2026-12-22
-- **Scope:** controls implemented in the backend through Phase 5
-  (GitHub webhook ingestion). Planned controls are labelled **Planned**.
+- **Scope:** controls implemented in the backend through Phase 6
+  (workflow and log retrieval, storage and redaction). Planned controls are
+  labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -68,8 +69,9 @@ depend on `require_organization_role(minimum)` or
 
 | Action | Viewer | Developer | Admin | Owner |
 |---|---|---|---|---|
-| View org, members, repositories, runs, investigations | yes | yes | yes | yes |
+| View org, members, repositories, runs, jobs, stored logs | yes | yes | yes | yes |
 | Toggle repository `monitoring_enabled` | no | yes | yes | yes |
+| Trigger GitHub run sync / fetch job logs | no | yes | yes | yes |
 | Change member role to viewer/developer | no | no | yes | yes |
 | Change member role to admin/owner | no | no | no | yes |
 | Modify/remove an admin or owner | no | no | no | yes |
@@ -236,6 +238,103 @@ endpoint stores run/job metadata synchronously.
   `monitoring_enabled`, run/job/step ingestion and updates, attempt separation,
   cross-installation mismatch rejection, malformed payload recording.
 
+## 2.3 Workflow and log retrieval, storage and redaction (implemented — Phase 6)
+
+### Settings
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LOG_STORAGE_BACKEND` | `local` | `local` filesystem (development) or `s3` (S3-compatible; requires the optional `s3` extra with `boto3`) |
+| `LOG_STORAGE_LOCAL_ROOT` | `var/logs` | Local storage root; resolved once and enforced on every key |
+| `LOG_MAX_BYTES` | `20_000_000` | Maximum downloaded log size; larger artifacts are rejected (`413 log_too_large`) |
+| `LOG_MAX_LINES` | `200_000` | Maximum retained lines; excess lines are dropped and `is_truncated=true` |
+| `LOG_RESPONSE_MAX_BYTES` | `1_000_000` | Maximum bytes returned by the log read endpoint (`content_truncated=true` when cut) |
+| `LOG_RETENTION_DAYS` | `30` | `expires_at` written on each artifact; expired reads return `410 log_expired` |
+| `LOG_FETCH_MAX_JOBS_PER_RUN` | `10` | Bound on jobs fetched per run sync/log batch |
+| `LOG_SYNC_MAX_RUNS` | `20` | Bound on runs pulled per sync |
+| `LOG_S3_*` | unset | Bucket (required for `s3`), prefix, region, endpoint, credentials (`SecretStr`), TLS and server-side encryption (default on). Endpoint URLs must be HTTPS or loopback |
+
+### Retrieval and storage pipeline
+
+1. **Metadata sync** (`POST /repositories/{id}/runs/sync`, role >= developer):
+   pulls the newest `LOG_SYNC_MAX_RUNS` runs and up to
+   `LOG_FETCH_MAX_JOBS_PER_RUN` jobs per run via the GitHub App installation
+   token, then upserts runs/jobs/steps using the same helpers as webhooks
+   (`app/services/workflow_ingestion.py`). Jobs whose `run_id`/`run_attempt` do
+   not match the run are ignored. Suspended installations return `409`.
+2. **Log fetch** (`POST /repositories/{id}/jobs/{job_id}/log` or
+   `POST /repositories/{id}/runs/{run_id}/logs`, role >= developer): only
+   completed jobs are eligible; the run-level endpoint selects completed jobs
+   with failed conclusions (`failure`, `timed_out`, `startup_failure`,
+   `cancelled`), bounded per run.
+3. **Bounded download:** `GitHubAppClient.download_job_log` streams the log with
+   a hard byte cap. GitHub's `302` redirect to object storage is followed
+   **without** forwarding the `Authorization` header, and redirect URLs must be
+   HTTPS (loopback HTTP allowed only for tests). If the download is truncated or
+   `Content-Length` exceeds `LOG_MAX_BYTES`, the artifact is rejected and
+   nothing is stored.
+4. **Sanitise before storage:** bytes are decoded as UTF-8 with replacement,
+   ANSI CSI/OSC sequences, C0/DEL control bytes, carriage returns and
+   bidi/zero-width characters are removed, and recognised secret patterns are
+   replaced with `[REDACTED:<kind>]` (`app/security/redaction.py`,
+   `REDACTION_VERSION = "1"`). Redaction is pattern-based and best-effort
+   (GitHub/AWS/Slack/Stripe/Google/npm/PyPI tokens, JWTs, private-key blocks,
+   `Authorization:`/`Bearer`, credential assignments, URL userinfo, Docker
+   `auth`); it cannot detect arbitrary bespoke formats. This limitation is
+   recorded in `THREAT_MODEL.md` T10.
+5. **Artifact write:** the **redacted** bytes are written to storage under a
+   deterministic, server-generated key (`repos/<repository_uuid>/jobs/
+   <job_uuid>.log`). Local storage validates keys, resolves the final path and
+   rejects traversal or symlink escape, writes via a temporary `0600` file with
+   `fsync` + atomic rename. S3 storage applies server-side AES256 encryption by
+   default. Raw logs never enter PostgreSQL.
+6. **Metadata row:** `workflow_logs` stores only `storage_key`, `size_bytes`,
+   `sha256` of the redacted artifact, `redaction_version`, `content_type`,
+   `is_truncated`, `fetched_at` and `expires_at`. Re-fetching is idempotent while
+   the artifact is fresh unless `force=true`.
+7. **Read** (`GET /repositories/{id}/jobs/{job_id}/log`, role >= viewer):
+   returns JSON metadata plus redacted `content`, never the `storage_key` or
+   storage location; expired artifacts return `410`; content is capped by
+   `LOG_RESPONSE_MAX_BYTES` and `content_truncated` reports truncation. The
+   response is JSON, so log text cannot become HTML.
+
+`purge_expired_logs` deletes expired artifacts and their rows; a storage delete
+failure leaves the row for retry. It is a service function today and is
+**Planned** to be scheduled from a worker in Phase 11.
+
+### Endpoints and RBAC
+
+| Endpoint | Minimum role |
+|---|---|
+| `GET /repositories/{id}/runs` (bounded list, optional `conclusion`) | Viewer |
+| `GET /repositories/{id}/runs/{run_id}` (run, jobs, steps, log metadata) | Viewer |
+| `GET /repositories/{id}/jobs/{job_id}/log` (redacted content) | Viewer |
+| `POST /repositories/{id}/runs/sync` | Developer |
+| `POST /repositories/{id}/runs/{run_id}/logs` | Developer |
+| `POST /repositories/{id}/jobs/{job_id}/log` | Developer |
+
+Every route resolves the repository through `require_repository_role`; run and
+job queries also filter by that repository id, so cross-tenant ids return `404`.
+
+### Tests
+
+- `tests/unit/test_redaction.py`: ten token shapes, private-key blocks,
+  assignments/headers/URLs/Docker auth, idempotence, ANSI/OSC/control/bidi
+  stripping, line truncation, benign text unchanged.
+- `tests/unit/test_log_storage.py`: local round-trip and `0600` permissions,
+  key validation, traversal and symlink-escape rejection, missing-file mapping,
+  S3 prefix/encryption/body-close behaviour with a fake client, backend config
+  validation.
+- `tests/unit/test_github_app_client.py`: workflow run/job listing bounds,
+  `404` mapping, log redirect without token forwarding, download truncation,
+  non-HTTPS redirect rejection, retry behaviour.
+- `tests/integration/test_workflows_api.py`: auth/RBAC, cross-tenant `404`s,
+  run sync and attempt filtering, malformed payload `502`, suspended
+  installation `409`, redaction before storage, idempotent/forced fetch,
+  oversized log rejection with no artifact, failed-job selection, per-job
+  failure counting, expired log `410`, response cap, line limit, retention
+  purge.
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |
@@ -248,7 +347,7 @@ endpoint stores run/job metadata synchronously.
 | Body limit | `MAX_REQUEST_BODY_BYTES` (default 1 MB); checks `Content-Length` and counts chunked bytes; returns `413` envelope |
 | Docs exposure | `/docs`, `/redoc`, `/openapi.json` disabled by default in production; `DOCS_ENABLED` overrides |
 | Error responses | Uniform envelope; validation errors stripped to location/message/type; unexpected exceptions return generic 500 and are logged server-side |
-| Secrets | `DATABASE_URL`, `GITHUB_OAUTH_CLIENT_SECRET`, `SECRET_KEY`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` are `SecretStr`; settings validation uses `hide_input_in_errors=True`; `SECRET_KEY` (>= 32 chars) is required in production and whenever OAuth is configured; `GITHUB_WEBHOOK_SECRET` is required in production when the GitHub App is configured |
+| Secrets | `DATABASE_URL`, `GITHUB_OAUTH_CLIENT_SECRET`, `SECRET_KEY`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` and `LOG_S3_SECRET_ACCESS_KEY` are `SecretStr`; settings validation uses `hide_input_in_errors=True`; `SECRET_KEY` (>= 32 chars) is required in production and whenever OAuth is configured; `GITHUB_WEBHOOK_SECRET` is required in production when the GitHub App is configured |
 
 ## 4. Database security (implemented)
 
@@ -267,7 +366,7 @@ endpoint stores run/job metadata synchronously.
 |---|---|---|
 | CSRF | Per-session CSRF token for browser mutations | 12 |
 | Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 11/15 |
-| Logs | Secret redaction before storage, ANSI stripping, size caps, safe archive handling | 6/7 |
+| Logs | Safe frontend text rendering, Phase 7 normalisation, worker task limits, scheduled retention | 7/11/12 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
 | CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Dependabot, pinned Actions | 18 |
