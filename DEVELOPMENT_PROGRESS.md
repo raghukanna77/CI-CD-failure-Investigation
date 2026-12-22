@@ -14,7 +14,7 @@ Last updated: 2026-12-22
 | 5 | Webhook ingestion | **Complete** |
 | 6 | Workflow & log retrieval, storage, redaction | **Complete** |
 | 7 | Log normalization & parsing | **Complete** |
-| 8 | Failure classification | Not started |
+| 8 | Failure classification | **Complete** |
 | 9 | Historical comparison | Not started |
 | 10 | Evidence & root-cause hypotheses | Not started |
 | 11 | Investigation orchestration (Celery/Redis) | Not started |
@@ -494,6 +494,101 @@ uvx bandit -r app                    -> 0 issues, 0 files skipped
   precedence/confidence arrives in Phase 8.
 - No LLM is used or required; optional LLM explanation remains Phase 10+.
 
+## Phase 8 - failure classification (complete)
+
+### Implemented
+
+- `app/analysis/classification.py` (pure, deterministic, no LLM):
+  - `classify_failure(jobs, run_conclusion=...) -> ClassificationResult` maps
+    parsed signals and run/job conclusions to `FailureCategory` values with
+    confidence, stable `rule_id`, deterministic explanation and line-anchored
+    evidence objects (excerpts kept for Phase 10; explanations never echo
+    untrusted excerpts).
+  - Categories and rules: `dependency_installation`, `compilation` (compiler
+    diagnostics such as TS/Rust/C/C++/`compilation failed`), `unit_test`,
+    `integration_test` (integration/E2E markers in excerpt, section or job
+    name), `linting` (new parser `lint_error` signals for flake8/ruff/eslint/
+    mypy/pylint/prettier/stylelint patterns), `build_configuration` (Docker/
+    make/npm build tooling, workflow startup failure), `environment_configuration`
+    (`command not found`, missing file/env, permission denied, exec format),
+    `network`, `authentication`, `resource_exhaustion` (OOM and exit code 137),
+    `timeout`, `unknown`.
+  - Precedence: confidence desc, then fixed category priority, then category
+    name; at most 5 classifications. Base confidence per rule plus capped
+    corroboration bonuses (distinct kinds + occurrences), never above 0.95.
+  - Generic evidence only (`##[error]`, bare error line, non-zero exit code),
+    cancellation, exception-only logs, missing logs and signal-less logs return
+    `unknown` with low confidence and explicit rule ids; no cause is invented.
+  - Metadata conclusions contribute observations (`timed_out` -> timeout,
+    `startup_failure` -> build configuration, `cancelled` -> unknown/cancelled)
+    even when no log was stored. Truncated logs/signal caps add limitations to
+    the report summary.
+  - Same-line `lint_error`/`dependency_error` suppresses duplicate generic
+    `build_error` classification.
+- `app/repositories/investigations.py`: run-scoped job/report lookups with
+  eager classification loading (`populate_existing`).
+- `app/services/investigations.py`:
+  - `classify_run` parses each job's stored redacted log (expired logs are
+    skipped and noted), runs the classifier, and persists:
+    `investigation_jobs` (status running -> completed, attempt increment,
+    timestamps, cleared error fields), `investigation_reports` (summary,
+    primary category, overall confidence, `engine_version="1"`,
+    `generated_at`), and ranked `failure_classifications` (`is_primary` on the
+    first, `Numeric(4,3)` confidence).
+  - Idempotent: an existing report from the current engine version is returned
+    unless `force=true`; forced reclassification replaces classifications and
+    increments the job attempt.
+  - No schema migration needed: the investigation tables already existed from
+    Phase 2.
+- `app/api/v1/investigations.py` + router wiring:
+  - `POST /repositories/{id}/runs/{run_id}/investigation` (developer role,
+    optional `force`) classifies synchronously and returns the report.
+  - `GET /repositories/{id}/runs/{run_id}/investigation` (viewer role) returns
+    the persisted report/classifications or `404`.
+  - Tenant scoping via `require_repository_role` + repository-scoped run
+    lookup; cross-tenant ids return `404`; responses contain no storage keys or
+    raw log content.
+- Parser adjustment: `FAILED` test-failure matching anchored to line start so
+  `BUILD FAILED` is a build error, not a test failure; added `lint_error`
+  patterns.
+
+### Tests
+
+- `tests/unit/test_classification.py` (26 cases): every failure category,
+  deterministic results, unknown/generic/cancelled/exception-only/no-log cases,
+  precedence (timeout/OOM over test failure), same-line lint/dependency
+  suppression, integration detection via job name/section, multi-job confidence
+  aggregation, sort order, metadata conclusions, truncation limitations,
+  explanations not echoing excerpts, confidence bounds.
+- `tests/unit/test_log_parser.py` (3 new): flake8/ruff/eslint lint signal
+  patterns.
+- `tests/integration/test_investigations_api.py` (6): unknown report
+  persistence and idempotent/forced classification, stored-log classification
+  and no raw excerpt/storage-key exposure, auth/RBAC/tenant `404`s, timeout
+  metadata without logs, expired log skip, forced reclassification replacing
+  rows.
+- Full suite: **355 passed** with `TEST_DATABASE_URL` set.
+
+### Verification
+
+```text
+uv run ruff format --check app tests -> 107 files already formatted
+uv run ruff check app tests          -> All checks passed!
+uv run mypy app                      -> Success: no issues found in 76 source files
+uv run pytest                        -> 355 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit    -> No known vulnerabilities found
+uvx bandit -r app                    -> 0 issues, 0 files skipped
+```
+
+### Not done in Phase 8 (tracked)
+
+- Historical comparison (Phase 9), evidence items and root-cause hypotheses
+  (Phase 10) are not persisted yet; classifications currently carry evidence
+  objects in memory only.
+- Investigation execution is synchronous on the request; Celery/Redis workers
+  and webhook-triggered enqueueing arrive in Phase 11.
+- Classifier rules are heuristic and conservative; no LLM is used or required.
+
 ## Security integration
 
 ### Threat model
@@ -501,15 +596,17 @@ uvx bandit -r app                    -> 0 issues, 0 files skipped
 `docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register.
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T08 (secret
-leakage via logs/errors), T10 (pattern-based log secret redaction before
+leakage via logs/errors), T09 (tenant isolation across org/member/repo/run/job/
+log/investigation endpoints), T10 (pattern-based log secret redaction before
 storage), T11 (tokens never exposed), T12 (health payload disclosure), T16 (SQL
 injection by construction), T22 (installation hijacking); T06 partial (backend
-ANSI/control stripping; frontend rendering pending); T09 partial (org/repo and
-run/job/log endpoints done; investigations pending); T13 partial (ingestion
-size/line/fan-out caps and bounded parser; worker limits pending); T14 mitigated
-by design (no archive extraction; local storage path guards); T15 partial (body
-caps + webhook HMAC; rate limiting planned Phase 11/15); T19 partial
-(deterministic parser treats log text as data; LLM adapter not built).
+ANSI/control stripping; frontend rendering pending); T07 partial (investigation
+rows/engine version exist; no audit events/actor attribution); T13 partial
+(ingestion size/line/fan-out caps, bounded parser and classifier; worker limits
+pending); T14 mitigated by design (no archive extraction; local storage path
+guards); T15 partial (body caps + webhook HMAC; rate limiting planned Phase
+11/15); T19 partial (deterministic parser/classifier treat log text as data;
+LLM adapter not built).
 
 ### Baseline scans
 
@@ -547,7 +644,9 @@ results: 0
 | S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
 | Expired-log purge not scheduled | Service function exists; no worker yet | Phase 11 |
 | Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
-| Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request | Phase 8/10 (classification/evidence persistence) |
+| Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request | Phase 10 (evidence persistence) |
+| Investigation evidence/hypotheses not persisted | Classifications persisted; evidence objects in memory only | Phase 10 |
+| Investigation execution is synchronous | Request holds DB connection during classification; bounded by log caps | Phase 11 (Celery) |
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
 
 ## Outstanding decisions
@@ -565,19 +664,20 @@ results: 0
 
 ## Next implementation task
 
-**Phase 8 - Failure classification**:
+**Phase 9 - Historical comparison**:
 
-1. Deterministic classifier over `ParsedLog` signals and workflow/job metadata:
-   map observations to `FailureCategory` values with explicit precedence and
-   confidence, returning the signals/excerpts that justify the category.
-2. Persist classifications in `failure_classifications` (one per investigation
-   report; unique report/rank constraints already exist) via an investigation
-   service/report model; keep line numbers and excerpts as evidence anchors.
-3. Handle ambiguous/unknown logs honestly (`unknown` category, low confidence)
-   and never invent causes when no signals exist.
-4. Tests: fixture logs per category (test, build/compile, dependency, timeout,
-   OOM, network, auth, configuration/command, cancellation, unknown), precedence
-   and tie-breaking, confidence bounds, malformed/empty/truncated logs, tenant
-   scoping when exposed.
-5. Update threat model (T06/T13), progress docs and changelog; add API/docs as
-   appropriate.
+1. Compare a failed run with earlier runs of the same workflow/branch (previous
+   success, previous failure, same-branch success) using tenant-scoped queries
+   over stored runs/jobs/steps and redacted logs; define bounded baseline
+   selection.
+2. Deterministic comparison signals: conclusion/status changes, failing vs
+   passing jobs/steps, duration anomalies, new/removed failure signals, log
+   similarity or signal deltas; persist `historical_comparisons` rows with
+   summary, JSONB details, limitations and baseline run reference.
+3. Integrate comparison into the investigation report service without breaking
+   Phase 8 classification idempotency; expose via the report response/endpoint
+   with tenant scoping and RBAC.
+4. Tests: baseline selection precedence/bounds, previous success/failure/same
+   branch comparisons, no-baseline case, duration/signal deltas, cross-tenant
+   isolation, idempotent/forced reruns, malformed/expired logs.
+5. Update threat model, security architecture, progress docs and changelog.

@@ -49,13 +49,22 @@ _EXIT_CODE = re.compile(
 # Ordered so that the first matching pattern for a kind wins; kinds are
 # deduplicated per line. Patterns are deliberately simple and bounded.
 _SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("test_failure", re.compile(r"\bFAILED\b")),
+    ("test_failure", re.compile(r"^\s*FAILED\b")),
     ("test_failure", re.compile(r"(?i)\bassertionerror\b")),
     ("test_failure", re.compile(r"^\s*---\s*FAIL:")),
     ("test_failure", re.compile(r"^FAIL\s+\S")),
     ("test_failure", re.compile(r"^\s*●\s")),
     ("test_failure", re.compile(r"^\s*✕\s")),
     ("test_failure", re.compile(r"(?i)\b\d+\s+failing\b")),
+    ("lint_error", re.compile(r"^[^\s:][^:\n]{0,200}:\d+:\d+:\s+[A-Z]{1,2}\d{1,4}\b")),
+    (
+        "lint_error",
+        re.compile(
+            r"(?i)\b(?:ruff|flake8|pylint|eslint|stylelint|prettier|black|isort|mypy)\b"
+            r"[^\n]{0,120}\b(?:error|errors|failed|failure|problem|problems)\b"
+        ),
+    ),
+    ("lint_error", re.compile(r"(?i)^\s*\d+:\d+\s+error\s+")),
     ("build_error", re.compile(r"^npm ERR!")),
     ("build_error", re.compile(r"\berror TS\d{1,6}\b")),
     ("build_error", re.compile(r"\berror\[E\d{1,6}\]")),

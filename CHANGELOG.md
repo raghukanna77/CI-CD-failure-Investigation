@@ -64,10 +64,22 @@ versioning follows [Semantic Versioning](https://semver.org/).
   (`GET /repositories/{id}/jobs/{job_id}/log/analysis`, viewer role, tenant
   scoped, expiry `410`) returning sections, counts, exit codes and
   line-anchored signals from the stored redacted artifact.
-- Unit and integration tests (312 passing with a real test database),
+- Deterministic failure classification (`app/analysis/classification.py`):
+  maps parsed signals and run/job metadata to all `FailureCategory` values with
+  confidence, stable rule ids, precedence/tie-breaking, bounded confidence
+  (<=0.95), honest `unknown` results for generic/missing/cancelled logs, and
+  metadata-only timeout/startup-failure/cancellation observations. Adds
+  `lint_error` parser signals and anchors `FAILED` test matching to line start.
+- Investigation classification persistence and endpoints:
+  `POST/GET /repositories/{id}/runs/{run_id}/investigation` (developer trigger,
+  viewer read, optional `force`) storing `investigation_jobs`,
+  `investigation_reports` and ranked `failure_classifications` with tenant
+  scoping, idempotency and expired-log handling.
+- Unit and integration tests (355 passing with a real test database),
   including schema constraint, cascade, tenant-isolation, auth, RBAC,
   GitHub App, webhook signature/ingestion, HTTP client, crypto, redaction,
-  log storage, log parser, workflow API and OpenAPI secret-schema tests.
+  log storage, log parser, failure classifier, workflow API, investigation API
+  and OpenAPI secret-schema tests.
 - Docker Compose PostgreSQL 16 service bound to loopback.
 - Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
 - Architecture overview, database design, ADRs, threat model and skill
@@ -95,14 +107,20 @@ versioning follows [Semantic Versioning](https://semver.org/).
   never returned, local storage rejects path traversal/symlink escape, and
   stored log reads return `410` after expiry. Secret detection is
   pattern-based and documented as best-effort.
+- Deterministic classification treats log text as data only (no execution, no
+  LLM); explanations never echo log excerpts; report responses contain no
+  storage keys or raw log content.
 - **Open:** CSRF token for browser mutations, rate limiting, CI scanning and
   container images; tracked in `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 
-- No failure classification, investigation engine, workers or frontend yet.
-- Parsed log signals are computed on demand and not persisted; Phase 8/10 will
-  persist classifications/evidence with line references.
+- No historical comparison, evidence/hypothesis persistence, workers or
+  frontend yet.
+- Parsed log signals are computed on demand; evidence excerpts are not yet
+  persisted in `evidence_items` (Phase 10).
+- Investigation classification runs synchronously on the request until Celery
+  workers arrive in Phase 11.
 - Webhook processing is synchronous and does not enqueue investigations until
   Celery/Redis arrive in Phase 11.
 - S3 storage is verified with a fake client only; live object-storage testing

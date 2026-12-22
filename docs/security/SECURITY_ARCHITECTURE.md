@@ -1,10 +1,10 @@
 # Security architecture
 
-- **Version:** 1.3
+- **Version:** 1.4
 - **Date:** 2026-12-22
-- **Scope:** controls implemented in the backend through Phase 7
-  (workflow/log retrieval, redaction, storage and deterministic parsing).
-  Planned controls are labelled **Planned**.
+- **Scope:** controls implemented in the backend through Phase 8
+  (workflow/log retrieval, redaction, storage, deterministic parsing and failure
+  classification). Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -69,9 +69,9 @@ depend on `require_organization_role(minimum)` or
 
 | Action | Viewer | Developer | Admin | Owner |
 |---|---|---|---|---|
-| View org, members, repositories, runs, jobs, stored logs and parsed analysis | yes | yes | yes | yes |
+| View org, members, repositories, runs, jobs, stored logs, parsed analysis and investigations | yes | yes | yes | yes |
 | Toggle repository `monitoring_enabled` | no | yes | yes | yes |
-| Trigger GitHub run sync / fetch job logs | no | yes | yes | yes |
+| Trigger GitHub run sync / fetch job logs / classify runs | no | yes | yes | yes |
 | Change member role to viewer/developer | no | no | yes | yes |
 | Change member role to admin/owner | no | no | no | yes |
 | Modify/remove an admin or owner | no | no | no | yes |
@@ -363,15 +363,63 @@ signals without an LLM and without executing any log content. It is exposed as
 - **Trust:** log text is data only; no shell/command execution and no network
   calls happen in the parser. Input is the already-redacted artifact.
 
-Parsing is on demand and not persisted. Phase 8 will classify failures from
-these signals; Phase 10 will persist evidence/excerpts with line references.
+Parsing is on demand and not persisted. Phase 8 classifies failures from these
+signals; Phase 10 will persist evidence/excerpts with line references.
 
 Tests: `tests/unit/test_log_parser.py` (timestamp/marker/section
 normalisation, nested sections, pytest failure fixture, traceback/stack frames,
-20 signal-pattern cases, exit code/OOM, zero exit, `add-mask` isolation, line
-and long-line caps, signal cap, empty/benign logs, invalid bounds) and
-`tests/integration/test_workflows_api.py` (analysis endpoint RBAC, tenant
-scoping, `404`, expired `410`, structured response).
+signal patterns incl. lint errors, exit code/OOM, zero exit, `add-mask`
+isolation, line and long-line caps, signal cap, empty/benign logs, invalid
+bounds) and `tests/integration/test_workflows_api.py` (analysis endpoint RBAC,
+tenant scoping, `404`, expired `410`, structured response).
+
+## 2.5 Deterministic failure classification (implemented — Phase 8)
+
+`app/analysis/classification.py` is a pure, deterministic classifier over
+`ParsedLog` signals and run/job conclusions. It never calls an LLM, never
+executes log content and never invents a cause when evidence is absent or
+generic.
+
+- **Inputs:** per-job `JobObservation` (GitHub job id, job name, conclusion,
+  optional parsed log) and the run conclusion. Metadata conclusions contribute
+  observations even without logs (`timed_out` -> timeout, `startup_failure` ->
+  build configuration, `cancelled` -> unknown/cancelled).
+- **Outputs:** ranked classifications (`category`, confidence, stable
+  `rule_id`, explanation, in-memory evidence anchors), primary category,
+  overall confidence, summary and limitations. At most 5 classifications;
+  confidence is capped at 0.95 and stored as `NUMERIC(4,3)`.
+- **Rules:** all `FailureCategory` values are reachable from specific signals
+  (dependency, compiler diagnostics, unit/integration tests, lint tool output,
+  build tooling, environment/command errors, network, authentication, OOM/exit
+  137, timeout). Generic signals (`##[error]`, bare error line, non-zero exit
+  code), cancellation, exception-only logs, missing logs and signal-less logs
+  produce `unknown` with low confidence and an explicit rule id.
+- **Precedence/ties:** confidence descending, then fixed category priority,
+  then category name. Same-line `lint_error`/`dependency_error` suppresses a
+  duplicate generic `build_error` classification.
+- **Explanations:** contain only deterministic counts, signal kinds, job count
+  and line numbers; untrusted log excerpts are never copied into explanations.
+  Excerpts remain in `ClassificationEvidence` for Phase 10.
+- **Bounds:** classifier works on bounded parser output; truncation/signal-cap
+  limitations are surfaced in the report summary. No extra regexes run over raw
+  logs in the classifier.
+- **Persistence:** `app/services/investigations.py` writes
+  `investigation_jobs` (running -> completed, attempt increment),
+  `investigation_reports` and `failure_classifications`; expired stored logs
+  are skipped and noted. Idempotent by `(workflow_run_id)` unless `force=true`.
+- **Endpoints:** `POST /repositories/{id}/runs/{run_id}/investigation`
+  (developer, optional `force`) and `GET` (viewer) return the report with no
+  storage keys or raw log content. Repository/run resolution is tenant-scoped;
+  cross-tenant ids return `404`.
+- **Tests:** `tests/unit/test_classification.py` (all categories, unknown
+  cases, precedence, same-line suppression, integration detection, multi-job
+  confidence, sorting, metadata conclusions, truncation limitations, no excerpt
+  echo, bounds) and `tests/integration/test_investigations_api.py` (persistence,
+  idempotency/force, stored-log classification, RBAC, tenant `404`, timeout
+  metadata, expired log, classification replacement).
+
+Historical comparisons, evidence persistence and hypotheses are **Planned**
+(Phase 9-10); synchronous execution moves to Celery workers in Phase 11.
 
 ## 3. Transport and HTTP hardening (implemented)
 
@@ -404,7 +452,7 @@ scoping, `404`, expired `410`, structured response).
 |---|---|---|
 | CSRF | Per-session CSRF token for browser mutations | 12 |
 | Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 11/15 |
-| Logs | Safe frontend text rendering, failure classification persistence, worker task limits, scheduled retention | 8/11/12 |
+| Logs | Safe frontend text rendering, evidence/hypothesis persistence, historical comparison, worker task limits, scheduled retention | 9/10/11/12 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
 | CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Dependabot, pinned Actions | 18 |

@@ -122,6 +122,9 @@ def test_traceback_and_stack_frames() -> None:
         ("ERROR: something went wrong", "error_line"),
         ("[FATAL] cannot continue", "error_line"),
         ("make: *** [Makefile:10: build] Error 2", "build_error"),
+        ("app/main.py:10:5: E501 Line too long", "lint_error"),
+        ("ruff check failed with 2 errors", "lint_error"),
+        ("  12:3  error  Unexpected var  no-unused-vars", "lint_error"),
     ],
 )
 def test_failure_signal_patterns(line: str, expected_kind: str) -> None:

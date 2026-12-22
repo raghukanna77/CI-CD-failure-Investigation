@@ -1,0 +1,90 @@
+"""Investigation classification endpoints.
+
+Routes resolve the repository and workflow run through tenant-scoped
+dependencies first, so cross-tenant ids return 404. Viewers can read reports;
+developers can trigger deterministic classification.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+
+from app.api.deps import (
+    DbSession,
+    LogStorageDep,
+    RepositoryAccess,
+    SettingsDep,
+    require_repository_role,
+)
+from app.core.exceptions import NotFoundError
+from app.models.enums import OrganizationRole
+from app.repositories import investigations as investigation_repo
+from app.repositories import workflows as workflow_repo
+from app.schemas.investigations import InvestigationReportOut
+from app.services.investigations import classify_run
+
+router = APIRouter(prefix="/repositories", tags=["investigations"])
+
+ViewerRepository = Annotated[
+    RepositoryAccess, Depends(require_repository_role(OrganizationRole.VIEWER))
+]
+DeveloperRepository = Annotated[
+    RepositoryAccess, Depends(require_repository_role(OrganizationRole.DEVELOPER))
+]
+
+
+def _report_out(report) -> InvestigationReportOut:
+    output = InvestigationReportOut.model_validate(report)
+    output.classifications.sort(
+        key=lambda item: (not item.is_primary, -item.confidence, item.category.value)
+    )
+    return output
+
+
+@router.post(
+    "/{repository_id}/runs/{run_id}/investigation",
+    response_model=InvestigationReportOut,
+    summary="Classify a workflow run deterministically",
+)
+def classify_workflow_run(
+    run_id: uuid.UUID,
+    access: DeveloperRepository,
+    db: DbSession,
+    settings: SettingsDep,
+    storage: LogStorageDep,
+    force: bool = False,
+) -> InvestigationReportOut:
+    run = workflow_repo.get_run(db, access.repository.id, run_id)
+    if run is None:
+        raise NotFoundError("Workflow run not found.")
+    report = classify_run(
+        db,
+        storage=storage,
+        settings=settings,
+        run=run,
+        force=force,
+    )
+    db.commit()
+    return _report_out(report)
+
+
+@router.get(
+    "/{repository_id}/runs/{run_id}/investigation",
+    response_model=InvestigationReportOut,
+    summary="Get the latest investigation report for a workflow run",
+)
+def get_workflow_run_investigation(
+    run_id: uuid.UUID,
+    access: ViewerRepository,
+    db: DbSession,
+) -> InvestigationReportOut:
+    run = workflow_repo.get_run(db, access.repository.id, run_id)
+    if run is None:
+        raise NotFoundError("Workflow run not found.")
+    report = investigation_repo.get_report_for_run(db, run.id)
+    if report is None:
+        raise NotFoundError("No investigation report exists for this run.")
+    return _report_out(report)
