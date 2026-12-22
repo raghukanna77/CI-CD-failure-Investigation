@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project are documented here.
+Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+versioning follows [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- FastAPI backend foundation with application factory and lifespan.
+- Environment-based configuration via pydantic-settings, with `SecretStr`
+  database URL and secret-safe validation errors.
+- SQLAlchemy 2.0 engine/session factories and declarative base with a stable
+  constraint naming convention.
+- Alembic baseline migration; the URL is injected from validated settings.
+- `GET /health` (liveness) and `GET /health/ready` (database readiness).
+- Centralised error envelope; unhandled exceptions never leak internals.
+- Domain schema (18 tables) covering identity/tenancy, GitHub installations,
+  workflow runs/jobs/steps/logs, webhook deliveries, audit logs, investigation
+  jobs/reports, classifications, evidence, hypotheses and comparisons.
+- Tenant-scoped repository queries (`organizations`, `github_repositories`)
+  that filter by the acting user's membership.
+- HTTP hardening: security headers, production HSTS, CSP, `X-Request-ID`
+  validation/echo/logging, request body size limit (413), deny-by-default CORS,
+  docs disabled in production by default (`DOCS_ENABLED` override).
+- Unit and integration tests (46 passing with a real test database), including
+  schema constraint, cascade and tenant-isolation tests.
+- Docker Compose PostgreSQL 16 service bound to loopback.
+- Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
+- Architecture overview, database design, ADRs, threat model and skill
+  verification record.
+
+### Security
+
+- `.env` is git-ignored and created with mode `600`.
+- Validation errors and settings representations do not expose credentials.
+- Health responses expose no infrastructure details.
+- `pytest` upgraded to 9.2.0 (fixes `PYSEC-2026-1845`); `pip-audit` clean.
+- **Open:** no authentication/authorization yet (Phase 3, next), no rate
+  limiting, no CI scanning or container images yet; tracked in
+  `docs/security/THREAT_MODEL.md`.
+
+### Known limitations
+
+- No GitHub integration, investigation engine, workers or frontend yet.
+- No commits or remote repository configured at the time of writing.

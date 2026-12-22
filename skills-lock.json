@@ -1,0 +1,26 @@
+{
+  "skills": {
+    "ci-cd-security": {
+      "commit": "cec5c9d99a86ae81041a89eee60f72ecb4d9cb1e",
+      "computedHash": "e867152a9265bd92de6752b5a787902a8f5f724432f37f584151c0dbccbd2894",
+      "skillPath": "skills/ci-cd-security/SKILL.md",
+      "source": "superagent-ai/skills",
+      "sourceType": "github"
+    },
+    "security-audit": {
+      "commit": "ff8913ca900023b4b50b7d0db54fb9c321d7d29f",
+      "computedHash": "df23e2827245d1e3128c698319ab88fbda0837053ba5d91ef08df8e4bb3211f7",
+      "skillPath": "skills/security-audit/SKILL.md",
+      "source": "cloudflare/security-audit-skill",
+      "sourceType": "github"
+    },
+    "security-threat-model": {
+      "commit": "49f948faa9258a0c61caceaf225e179651397431",
+      "computedHash": "6d66f27a8e4353f49264547acf4e541efd835f2e3a2d91f5a43e2104be5bd65e",
+      "skillPath": "skills/.curated/security-threat-model/SKILL.md",
+      "source": "openai/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

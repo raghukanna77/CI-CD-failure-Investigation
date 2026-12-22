@@ -1,0 +1,91 @@
+"""Application entry point.
+
+Composition root: the only place that wires configuration, the database engine,
+routers and exception handlers together.
+
+Startup intentionally does **not** open a database connection. A database
+outage should fail the readiness probe (503) and let the orchestrator route
+around the instance - not crash-loop the process. Schema creation is Alembic's
+job, never ``Base.metadata.create_all()`` at runtime.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.api.errors import register_exception_handlers
+from app.api.health import router as health_router
+from app.api.middleware import register_middleware
+from app.api.v1.router import api_router
+from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
+from app.db.session import create_db_engine, create_session_factory
+
+logger = logging.getLogger(__name__)
+
+DESCRIPTION = """
+Backend for **CI Failure Investigator**, a platform that diagnoses failed
+GitHub Actions runs with traceable evidence instead of guesswork.
+
+Phase 1 exposes infrastructure endpoints only. Business endpoints are added
+under `/api/v1` in later phases.
+"""
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings: Settings = app.state.settings
+    engine = create_db_engine(settings)
+    app.state.db_engine = engine
+    app.state.session_factory = create_session_factory(engine)
+    logger.info(
+        "Started %s v%s (environment=%s)",
+        settings.app_name,
+        settings.app_version,
+        settings.environment,
+    )
+    try:
+        yield
+    finally:
+        engine.dispose()
+        logger.info("Database engine disposed; shutdown complete")
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Application factory.
+
+    Tests call this directly with overridden settings; production uses the
+    module-level ``app`` below.
+    """
+    settings = settings or get_settings()
+    configure_logging(settings.log_level, json_output=settings.is_production)
+
+    docs_enabled = settings.docs_enabled_resolved
+    app = FastAPI(
+        title=settings.app_name,
+        description=DESCRIPTION,
+        version=settings.app_version,
+        lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
+    app.state.settings = settings
+
+    register_middleware(
+        app,
+        max_body_bytes=settings.max_request_body_bytes,
+        hsts=settings.hsts_enabled,
+        cors_origins=settings.cors_allow_origins,
+    )
+    register_exception_handlers(app)
+    app.include_router(health_router)
+    app.include_router(api_router, prefix=settings.api_v1_prefix)
+    return app
+
+
+app = create_app()
