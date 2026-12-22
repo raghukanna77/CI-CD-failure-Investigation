@@ -101,6 +101,7 @@ class Settings(BaseSettings):
     log_storage_local_root: Path = PROJECT_ROOT / "var" / "logs"
     log_max_bytes: int = Field(default=20_000_000, ge=1024, le=200_000_000)
     log_max_lines: int = Field(default=200_000, ge=100, le=2_000_000)
+    log_parse_max_line_chars: int = Field(default=16_384, ge=256, le=100_000)
     log_response_max_bytes: int = Field(default=1_000_000, ge=1024, le=20_000_000)
     log_retention_days: int = Field(default=30, ge=1, le=3650)
     log_fetch_max_jobs_per_run: int = Field(default=10, ge=1, le=100)

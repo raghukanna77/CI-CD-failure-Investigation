@@ -13,7 +13,7 @@ Last updated: 2026-12-22
 | 4 | GitHub App integration | **Complete** |
 | 5 | Webhook ingestion | **Complete** |
 | 6 | Workflow & log retrieval, storage, redaction | **Complete** |
-| 7 | Log normalization & parsing | Not started |
+| 7 | Log normalization & parsing | **Complete** |
 | 8 | Failure classification | Not started |
 | 9 | Historical comparison | Not started |
 | 10 | Evidence & root-cause hypotheses | Not started |
@@ -428,6 +428,72 @@ uvx bandit -r app             -> 0 issues, 0 files skipped
   be missed (documented in threat model T10). Log parsing/normalisation is
   Phase 7; safe frontend rendering is Phase 12.
 
+## Phase 7 - log normalization and parsing (complete)
+
+### Implemented
+
+- `app/parsing/logs.py` (pure, deterministic, no LLM, no execution of log text):
+  - `parse_log(text, max_lines, max_line_chars, max_signals) -> ParsedLog`.
+  - normalises GitHub timestamp prefixes (`...Z`, up to 9 fractional digits) to
+    UTC timestamps attached to signals; strips a leading BOM.
+  - recognises GitHub Actions markers `group`, `endgroup`, `error`, `warning`,
+    `notice`, `command`, `debug`, `section`, `add-mask`; nested group sections
+    are tracked with a bounded stack and signals carry their section. The
+    `add-mask` payload is replaced with `[masked]` and never parsed or echoed.
+  - extracts line-anchored signals with bounded excerpts (300 chars):
+    `error_marker`, `test_failure`, `build_error`, `python_exception`,
+    `stack_trace`, `dependency_error`, `timeout`, `out_of_memory`,
+    `network_error`, `auth_error`, `command_error`, `cancelled`, `error_line`,
+    `exit_code` (non-zero; exit code 137 also emits `out_of_memory`).
+  - counts `##[error]`/`##[warning]` markers, collects unique non-zero exit
+    codes and `first_signal_line`.
+  - bounds: `LOG_PARSE_MAX_LINE_CHARS` (default 16,384; longer lines marked
+    `[line truncated]`), `LOG_MAX_LINES`, signal cap 500, sections cap 1,000,
+    section stack depth 64; truncation flags are returned in `ParsedLog`.
+  - regular expressions are linear-time over a bounded line (no nested
+    quantifiers); input is expected to be the redacted artifact.
+- `app/services/workflow_logs.py`: `parse_stored_log` loads the stored redacted
+  artifact, enforces expiry (`410 log_expired`) and delegates to `parse_log`
+  with configured bounds. Parsing is on demand; no new table/migration.
+- `app/api/v1/workflows.py`:
+  `GET /repositories/{id}/jobs/{job_id}/log/analysis` (viewer role, tenant
+  scoped, `404` for missing job/log, `410` for expired log) returns
+  `ParsedLogOut` (line count, truncation flags, sections, marker counts, exit
+  codes, first signal line, signals with line number, timestamp, section,
+  excerpt, kind and optional exit code). No storage key is returned.
+- `LOG_PARSE_MAX_LINE_CHARS` setting added to config, `.env.example` and README.
+
+### Tests
+
+- `tests/unit/test_log_parser.py` (32 cases): timestamp/marker/section
+  normalisation, nested sections, pytest failure fixture, traceback/stack
+  frames, 20 parametrised signal patterns, exit code 137/OOM, zero exit code,
+  `add-mask` payload isolation, line limit, long-line truncation, signal cap
+  (counts still scanned), empty/benign logs, invalid bounds.
+- `tests/integration/test_workflows_api.py` (3 new): structured analysis
+  response and RBAC (viewer read, developer fetch), auth/tenant scoping `404`,
+  expired log `410`.
+- Full suite: **312 passed** with `TEST_DATABASE_URL` set.
+
+### Verification
+
+```text
+uv run ruff format --check app tests -> 99 files already formatted
+uv run ruff check app tests          -> All checks passed!
+uv run mypy app                      -> Success: no issues found in 70 source files
+uv run pytest                        -> 312 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit    -> No known vulnerabilities found
+uvx bandit -r app                    -> 0 issues, 0 files skipped
+```
+
+### Not done in Phase 7 (tracked)
+
+- Parsed signals are not persisted; Phase 8 will classify failures and Phase 10
+  will store evidence with line references.
+- Signal extraction is heuristic and intentionally conservative; classification
+  precedence/confidence arrives in Phase 8.
+- No LLM is used or required; optional LLM explanation remains Phase 10+.
+
 ## Security integration
 
 ### Threat model
@@ -440,9 +506,10 @@ storage), T11 (tokens never exposed), T12 (health payload disclosure), T16 (SQL
 injection by construction), T22 (installation hijacking); T06 partial (backend
 ANSI/control stripping; frontend rendering pending); T09 partial (org/repo and
 run/job/log endpoints done; investigations pending); T13 partial (ingestion
-size/line/fan-out caps; worker limits pending); T14 mitigated by design (no
-archive extraction; local storage path guards); T15 partial (body caps + webhook
-HMAC; rate limiting planned Phase 11/15).
+size/line/fan-out caps and bounded parser; worker limits pending); T14 mitigated
+by design (no archive extraction; local storage path guards); T15 partial (body
+caps + webhook HMAC; rate limiting planned Phase 11/15); T19 partial
+(deterministic parser treats log text as data; LLM adapter not built).
 
 ### Baseline scans
 
@@ -480,6 +547,7 @@ results: 0
 | S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
 | Expired-log purge not scheduled | Service function exists; no worker yet | Phase 11 |
 | Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
+| Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request | Phase 8/10 (classification/evidence persistence) |
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
 
 ## Outstanding decisions
@@ -497,18 +565,19 @@ results: 0
 
 ## Next implementation task
 
-**Phase 7 - Log normalization and parsing**:
+**Phase 8 - Failure classification**:
 
-1. Parse stored redacted logs deterministically (no LLM): normalise line
-   endings/timestamps, recognise GitHub Actions markers (`##[group]`,
-   `##[error]`, `##[warning]`, command echo lines), associate lines with jobs and
-   steps where available.
-2. Extract structured failure signals: failing test names, compiler/build
-   errors, command exit codes, stack-trace frames, timeout/OOM/network/auth
-   indicators; keep original line references as evidence anchors.
-3. Keep parsing bounded (line/byte caps, no regex catastrophic backtracking),
-   treat all log text as untrusted data, and decide what to persist (parsed
-   segments/excerpts) without putting raw logs in PostgreSQL.
-4. Tests with fixture logs (pytest, npm, Docker build, compile error, timeout,
-   OOM, cancellation, truncated/malformed logs) and adversarial inputs.
-5. Update threat model (T06/T19), progress docs and changelog.
+1. Deterministic classifier over `ParsedLog` signals and workflow/job metadata:
+   map observations to `FailureCategory` values with explicit precedence and
+   confidence, returning the signals/excerpts that justify the category.
+2. Persist classifications in `failure_classifications` (one per investigation
+   report; unique report/rank constraints already exist) via an investigation
+   service/report model; keep line numbers and excerpts as evidence anchors.
+3. Handle ambiguous/unknown logs honestly (`unknown` category, low confidence)
+   and never invent causes when no signals exist.
+4. Tests: fixture logs per category (test, build/compile, dependency, timeout,
+   OOM, network, auth, configuration/command, cancellation, unknown), precedence
+   and tie-breaking, confidence bounds, malformed/empty/truncated logs, tenant
+   scoping when exposed.
+5. Update threat model (T06/T13), progress docs and changelog; add API/docs as
+   appropriate.

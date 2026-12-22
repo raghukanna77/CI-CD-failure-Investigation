@@ -41,6 +41,7 @@ from app.core.exceptions import (
 from app.integrations.github_app import GitHubAppClient
 from app.models.github import Repository
 from app.models.workflow import WorkflowJob, WorkflowLog, WorkflowRun
+from app.parsing.logs import ParsedLog, parse_log
 from app.repositories.workflows import get_log_for_job, list_jobs_for_run
 from app.schemas.webhooks import WorkflowJobData, WorkflowRunData
 from app.security.redaction import sanitize_log
@@ -268,6 +269,28 @@ def read_job_log(
         data = data[: settings.log_response_max_bytes]
     # Truncation may split a multi-byte character; ignore the dangling bytes.
     return data.decode("utf-8", errors="ignore"), truncated
+
+
+def parse_stored_log(
+    *,
+    storage: LogStorage,
+    settings: Settings,
+    log: WorkflowLog,
+    now: datetime | None = None,
+) -> ParsedLog:
+    """Parse the full stored, redacted artifact into bounded failure signals."""
+    current = now or _utcnow()
+    if log.expires_at is not None and log.expires_at <= current:
+        raise LogExpiredError()
+    data = storage.read(log.storage_key)
+    if len(data) > settings.log_max_bytes:
+        data = data[: settings.log_max_bytes]
+    text = data.decode("utf-8", errors="ignore")
+    return parse_log(
+        text,
+        max_lines=settings.log_max_lines,
+        max_line_chars=settings.log_parse_max_line_chars,
+    )
 
 
 def purge_expired_logs(

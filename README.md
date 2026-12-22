@@ -5,11 +5,11 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-6 complete.** Backend foundation, database schema, GitHub
-> OAuth sessions/RBAC, GitHub App integration, webhook ingestion, and workflow
-> run/job retrieval with redacted log storage are implemented and tested.
-> Log parsing, the investigation engine, background workers, the frontend and
-> deployment are not implemented yet. See
+> **Status: Phases 0-7 complete.** Backend foundation, database schema, GitHub
+> OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
+> run/job retrieval with redacted log storage, and deterministic log parsing are
+> implemented and tested. Failure classification, the investigation engine,
+> background workers, the frontend and deployment are not implemented yet. See
 > [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
@@ -110,6 +110,7 @@ project-root `.env` (a `backend/.env` overrides it). Nothing is hardcoded.
 | `LOG_STORAGE_LOCAL_ROOT` | no | `var/logs` | Root directory for local log artifacts (redacted, mode `0600`). |
 | `LOG_MAX_BYTES` | no | `20000000` | Maximum downloaded log size; oversized logs are rejected. |
 | `LOG_MAX_LINES` | no | `200000` | Maximum retained log lines before truncation. |
+| `LOG_PARSE_MAX_LINE_CHARS` | no | `16384` | Per-line cap while parsing stored logs into signals. |
 | `LOG_RESPONSE_MAX_BYTES` | no | `1000000` | Maximum log bytes returned by the read endpoint. |
 | `LOG_RETENTION_DAYS` | no | `30` | Expiry written to each stored log's metadata. |
 
@@ -135,6 +136,7 @@ and comments in [.env.example](.env.example) and
 | `POST` | `/api/v1/repositories/{id}/runs/sync` | Pull recent runs/jobs from GitHub |
 | `POST` | `/api/v1/repositories/{id}/runs/{run_id}/logs` | Fetch failed-job logs for a run |
 | `GET/POST` | `/api/v1/repositories/{id}/jobs/{job_id}/log` | Read redacted log / fetch from GitHub |
+| `GET` | `/api/v1/repositories/{id}/jobs/{job_id}/log/analysis` | Deterministic parsed log signals |
 | `POST` | `/api/v1/webhooks/github` | HMAC-verified GitHub webhook receiver |
 
 Errors use one envelope: `{"error": {"code": "...", "message": "...", "details": [...]}}`.

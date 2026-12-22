@@ -42,6 +42,31 @@ class WorkflowLogContentOut(WorkflowLogMetadataOut):
     content_truncated: bool
 
 
+class LogSignalOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: str
+    line_number: int
+    excerpt: str
+    section: str | None
+    exit_code: int | None
+    timestamp: datetime | None
+
+
+class ParsedLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    line_count: int
+    truncated: bool
+    signals_truncated: bool
+    sections: list[str]
+    signals: list[LogSignalOut]
+    error_count: int
+    warning_count: int
+    exit_codes: list[int]
+    first_signal_line: int | None
+
+
 class WorkflowJobOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

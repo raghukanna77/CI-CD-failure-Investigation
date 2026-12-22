@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.3
+- **Version:** 1.4
 - **Date:** 2026-12-22
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 6
-  and the planned Phase 7-17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 7
+  and the planned Phase 8-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,7 +11,7 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 6)
+### Implemented today (through Phase 7)
 
 ```
 Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
@@ -19,12 +19,13 @@ Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> Postgr
                                ├── /health, /health/ready
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
                                ├── /api/v1/organizations/*, /api/v1/repositories/*
-                               ├── /api/v1/repositories/*/runs, /jobs, /log
+                               ├── /api/v1/repositories/*/runs, /jobs, /log, /log/analysis
                                ├── /api/v1/github/*, /api/v1/organizations/*/github/*
                                └── /api/v1/webhooks/github (HMAC-SHA256 verified)
                                         │
                                         └──HTTPS──> GitHub REST API (App JWT / installation token)
                                                          └─ job logs ─> redact ─> log storage (local/S3)
+                                                                          └─ deterministic parser ─> signals
 GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 ```
 
@@ -32,7 +33,8 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
   sessions; organisation-scoped RBAC; GitHub App installation linking and
   repository metadata sync; verified webhook ingestion of installation,
   repository, workflow run and workflow job events; pull-based run sync and
-  bounded job log retrieval with redaction before storage.
+  bounded job log retrieval with redaction before storage; deterministic log
+  parsing into bounded, line-anchored signals.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
   (`docker-compose.yml`). Log bodies live in local filesystem storage
   (development) or S3-compatible object storage; PostgreSQL holds metadata and
@@ -43,8 +45,8 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 
 ### Planned (not built)
 
-- Log normalisation/parsing (Phase 7).
-- Investigation engine, evidence graph, optional LLM adapter (Phase 8-10).
+- Failure classification and investigation engine, evidence graph, optional LLM
+  adapter (Phase 8-10).
 - Celery + Redis workers (Phase 11); investigation enqueue on webhook events and
   scheduled log retention.
 - React frontend (Phase 12).
@@ -82,7 +84,7 @@ security decisions made in Phase 3-6 are expensive to reverse.
 | B5 | Backend → Celery workers | Redis broker (planned) | Not built |
 | B6 | Backend → GitHub API | HTTPS + App JWT (RS256, 9 min) / cached installation token | Implemented |
 | B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 over raw body; delivery ID idempotency; 1 MB body cap | Implemented (rate limiting planned) |
-| B8 | GitHub logs → redaction/storage/parser | Untrusted bytes; bounded download, control-sequence stripping and secret redaction before storage | Implemented Phase 6 (parser Phase 7) |
+| B8 | GitHub logs → redaction/storage/parser | Untrusted bytes; bounded download, control-sequence stripping and secret redaction before storage; deterministic bounded parser | Implemented Phase 6-7 |
 | B9 | Containers → host | Docker isolation | Partial (Postgres only; no app image yet) |
 
 ## 4. Attacker capabilities
@@ -212,8 +214,10 @@ Planned / Accepted.
   `tests/unit/test_redaction.py` (`test_ansi_and_control_sequences_are_removed`,
   `test_sanitize_log_strips_then_redacts_and_versions_result`) and
   `tests/integration/test_workflows_api.py`
-  (`test_fetch_job_log_redacts_before_storage_and_reads_back`). Frontend
-  rendering and Phase 7 normalisation are still pending.
+  (`test_fetch_job_log_redacts_before_storage_and_reads_back`). Phase 7 parser
+  also normalises Actions markers and timestamps and returns plain-text bounded
+  excerpts (`tests/unit/test_log_parser.py`). Frontend rendering remains
+  pending (Phase 12).
 
 ### T07 — No audit trail for investigations (Repudiation) — Medium
 
@@ -366,8 +370,11 @@ Planned / Accepted.
   (`test_fetch_job_log_rejects_oversized_download`,
   `test_service_rejects_oversized_log_without_writing`,
   `test_line_limit_marks_stored_log_truncated`,
-  `test_log_response_is_bounded_and_marks_truncation`). Per-task time limits and
-  queue bounds arrive with Celery in Phase 11.
+  `test_log_response_is_bounded_and_marks_truncation`). Phase 7 adds bounded
+  parsing: per-line cap `LOG_PARSE_MAX_LINE_CHARS`, line cap `LOG_MAX_LINES`,
+  500-signal cap, bounded section stack/list and linear-time regexes
+  (`tests/unit/test_log_parser.py`: line/long-line/signal cap tests). Per-task
+  time limits and queue bounds arrive with Celery in Phase 11.
 
 ### T14 — Archive bomb / zip slip (Denial of service / path traversal) — High
 
@@ -452,7 +459,12 @@ Planned / Accepted.
   feature works with no LLM configured.
 - **Verification test:** injection fixtures cannot alter category/confidence;
   output validated against schema; no tool calls available.
-- **Status:** **Planned — Phase 7.** No LLM code exists.
+- **Status:** **Partial — Phase 7 (deterministic parser treats logs as data);
+  LLM adapter not built.** `app/parsing/logs.py` only pattern-matches bounded
+  lines and returns structured signals/excerpts; it executes nothing and has no
+  model or tools. `##[add-mask]` payloads are discarded. The optional LLM
+  adapter remains **Planned** (Phase 10+) and must receive only redacted
+  evidence, have no tools, and never override deterministic analysis.
 
 ### T20 — Malicious agent skill (Supply chain, process) — Medium
 
@@ -525,10 +537,10 @@ Planned / Accepted.
 | T08 | Secret leakage via logs/errors | High | **Implemented** | 1 |
 | T10 | Secrets in CI logs | High | **Implemented** (pattern-based) | 6 |
 | T11 | Token exposed to browser | High | **Implemented** | 4 |
-| T13 | Unbounded log processing | High | Partial (ingestion bounds) | 6/11 |
+| T13 | Unbounded log processing | High | Partial (ingestion + parser bounds) | 6/11 |
 | T14 | Archive bomb / zip slip | High | Mitigated by design (no archives) | 6 |
 | T17 | Supply-chain compromise | High | Partial | 2/10 |
-| T19 | Prompt injection | High | Planned | 7 |
+| T19 | Prompt injection | High | Partial (deterministic parser; no LLM yet) | 10 |
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
 | T06 | Log/terminal injection | Medium | Partial (backend strip; frontend pending) | 6/8 |

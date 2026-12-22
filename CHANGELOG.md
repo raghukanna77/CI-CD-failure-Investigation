@@ -53,10 +53,21 @@ versioning follows [Semantic Versioning](https://semver.org/).
   storage backends, SHA-256/size/expiry metadata in PostgreSQL, redacted log
   read endpoint with response cap and expiry handling, oversized log rejection,
   per-run failed-job log fetching and retention purge service.
-- Unit and integration tests (277 passing with a real test database),
+- Deterministic log normalisation and parsing (`app/parsing/logs.py`):
+  GitHub timestamp prefixes normalised to UTC, Actions markers
+  (`##[group]`, `##[error]`, `##[warning]`, `##[endgroup]`, ...) handled with
+  nested section tracking, bounded line/line-length/signal caps, and structured
+  signal extraction (test failures, build/compile errors, Python exceptions and
+  stack traces, dependency/network/auth/command errors, timeouts, OOM, exit
+  codes, cancellations). `##[add-mask]` payloads are never parsed or echoed.
+- Parsed-log analysis endpoint
+  (`GET /repositories/{id}/jobs/{job_id}/log/analysis`, viewer role, tenant
+  scoped, expiry `410`) returning sections, counts, exit codes and
+  line-anchored signals from the stored redacted artifact.
+- Unit and integration tests (312 passing with a real test database),
   including schema constraint, cascade, tenant-isolation, auth, RBAC,
   GitHub App, webhook signature/ingestion, HTTP client, crypto, redaction,
-  log storage, workflow API and OpenAPI secret-schema tests.
+  log storage, log parser, workflow API and OpenAPI secret-schema tests.
 - Docker Compose PostgreSQL 16 service bound to loopback.
 - Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
 - Architecture overview, database design, ADRs, threat model and skill
@@ -89,7 +100,9 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Known limitations
 
-- No log normalisation/parsing, investigation engine, workers or frontend yet.
+- No failure classification, investigation engine, workers or frontend yet.
+- Parsed log signals are computed on demand and not persisted; Phase 8/10 will
+  persist classifications/evidence with line references.
 - Webhook processing is synchronous and does not enqueue investigations until
   Celery/Redis arrive in Phase 11.
 - S3 storage is verified with a fake client only; live object-storage testing

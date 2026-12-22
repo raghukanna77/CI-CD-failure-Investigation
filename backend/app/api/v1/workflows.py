@@ -26,6 +26,7 @@ from app.models.enums import OrganizationRole
 from app.repositories import workflows as workflow_repo
 from app.schemas.workflows import (
     LogFetchOut,
+    ParsedLogOut,
     RunSyncOut,
     WorkflowLogContentOut,
     WorkflowLogMetadataOut,
@@ -198,3 +199,25 @@ def read_workflow_job_log(
     if log is None:
         raise NotFoundError("No stored log exists for this job.")
     return _log_content(log, storage=storage, settings=settings)
+
+
+@router.get(
+    "/{repository_id}/jobs/{job_id}/log/analysis",
+    response_model=ParsedLogOut,
+    summary="Parse the stored log into deterministic failure signals",
+)
+def analyze_workflow_job_log(
+    job_id: uuid.UUID,
+    access: ViewerRepository,
+    db: DbSession,
+    settings: SettingsDep,
+    storage: LogStorageDep,
+) -> ParsedLogOut:
+    job = workflow_repo.get_job(db, access.repository.id, job_id)
+    if job is None:
+        raise NotFoundError("Workflow job not found.")
+    log = job.log
+    if log is None:
+        raise NotFoundError("No stored log exists for this job.")
+    parsed = workflow_logs.parse_stored_log(storage=storage, settings=settings, log=log)
+    return ParsedLogOut.model_validate(parsed)

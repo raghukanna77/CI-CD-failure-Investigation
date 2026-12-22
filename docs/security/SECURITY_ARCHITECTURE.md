@@ -1,10 +1,10 @@
 # Security architecture
 
-- **Version:** 1.2
+- **Version:** 1.3
 - **Date:** 2026-12-22
-- **Scope:** controls implemented in the backend through Phase 6
-  (workflow and log retrieval, storage and redaction). Planned controls are
-  labelled **Planned**.
+- **Scope:** controls implemented in the backend through Phase 7
+  (workflow/log retrieval, redaction, storage and deterministic parsing).
+  Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -69,7 +69,7 @@ depend on `require_organization_role(minimum)` or
 
 | Action | Viewer | Developer | Admin | Owner |
 |---|---|---|---|---|
-| View org, members, repositories, runs, jobs, stored logs | yes | yes | yes | yes |
+| View org, members, repositories, runs, jobs, stored logs and parsed analysis | yes | yes | yes | yes |
 | Toggle repository `monitoring_enabled` | no | yes | yes | yes |
 | Trigger GitHub run sync / fetch job logs | no | yes | yes | yes |
 | Change member role to viewer/developer | no | no | yes | yes |
@@ -335,6 +335,44 @@ job queries also filter by that repository id, so cross-tenant ids return `404`.
   failure counting, expired log `410`, response cap, line limit, retention
   purge.
 
+## 2.4 Log normalisation and parsing (implemented — Phase 7)
+
+`app/parsing/logs.py` converts the stored redacted log into bounded, structured
+signals without an LLM and without executing any log content. It is exposed as
+`GET /repositories/{id}/jobs/{job_id}/log/analysis` (viewer role, tenant scoped,
+`404` for missing job/log, `410` for expired log).
+
+- **Normalisation:** strips a leading BOM; parses GitHub timestamp prefixes
+  (`YYYY-MM-DDTHH:MM:SS[.fraction]Z`, up to 9 fractional digits, truncated to
+  microseconds) into UTC timestamps; recognises Actions markers
+  (`##[group]`, `##[endgroup]`, `##[error]`, `##[warning]`, `##[notice]`,
+  `##[command]`, `##[debug]`, `##[section]`, `##[add-mask]`). Group markers
+  maintain a bounded nested section stack; signals record their section.
+  `##[add-mask]` payloads are replaced with `[masked]` and never parsed.
+- **Signals:** line-anchored observations with kind, line number, timestamp,
+  section, bounded excerpt (300 chars) and optional exit code: `error_marker`,
+  `test_failure`, `build_error`, `python_exception`, `stack_trace`,
+  `dependency_error`, `timeout`, `out_of_memory`, `network_error`, `auth_error`,
+  `command_error`, `cancelled`, `error_line`, `exit_code` (non-zero; 137 also
+  emits `out_of_memory`). Marker counts, unique exit codes, sections and
+  `first_signal_line` are returned.
+- **Bounds:** `LOG_MAX_LINES`, `LOG_PARSE_MAX_LINE_CHARS` (default 16,384;
+  longer lines are marked `[line truncated]`), at most 500 signals, 1,000
+  sections and section-stack depth 64. Truncation is reported via `truncated`
+  and `signals_truncated`. Patterns are linear-time over a bounded line.
+- **Trust:** log text is data only; no shell/command execution and no network
+  calls happen in the parser. Input is the already-redacted artifact.
+
+Parsing is on demand and not persisted. Phase 8 will classify failures from
+these signals; Phase 10 will persist evidence/excerpts with line references.
+
+Tests: `tests/unit/test_log_parser.py` (timestamp/marker/section
+normalisation, nested sections, pytest failure fixture, traceback/stack frames,
+20 signal-pattern cases, exit code/OOM, zero exit, `add-mask` isolation, line
+and long-line caps, signal cap, empty/benign logs, invalid bounds) and
+`tests/integration/test_workflows_api.py` (analysis endpoint RBAC, tenant
+scoping, `404`, expired `410`, structured response).
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |
@@ -366,7 +404,7 @@ job queries also filter by that repository id, so cross-tenant ids return `404`.
 |---|---|---|
 | CSRF | Per-session CSRF token for browser mutations | 12 |
 | Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 11/15 |
-| Logs | Safe frontend text rendering, Phase 7 normalisation, worker task limits, scheduled retention | 7/11/12 |
+| Logs | Safe frontend text rendering, failure classification persistence, worker task limits, scheduled retention | 8/11/12 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
 | CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Dependabot, pinned Actions | 18 |

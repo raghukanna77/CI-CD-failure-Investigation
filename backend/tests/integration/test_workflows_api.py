@@ -533,6 +533,107 @@ def test_log_response_is_bounded_and_marks_truncation(
     assert len(body["content"]) == 50
 
 
+# --- log analysis endpoint ---------------------------------------------------
+
+
+def test_log_analysis_endpoint_returns_structured_signals(
+    api_client: TestClient,
+    world: World,
+    github_app_client: FakeGitHubAppClient,
+) -> None:
+    github_app_client.job_logs[(world.repo_a.full_name, world.job_a.github_job_id)] = (
+        b"2026-01-01T10:00:00Z ##[group]Run tests\n"
+        b"2026-01-01T10:00:01Z FAILED tests/test_api.py::test_health\n"
+        b"2026-01-01T10:00:02Z ##[error]Process completed with exit code 1.\n"
+        b"2026-01-01T10:00:03Z ##[endgroup]\n"
+    )
+    _as(api_client, world, "viewer")
+    base = f"/api/v1/repositories/{world.repo_a.id}/jobs/{world.job_a.id}/log"
+
+    missing = api_client.get(f"{base}/analysis")
+    assert missing.status_code == 404
+
+    assert (
+        api_client.post(
+            f"/api/v1/repositories/{world.repo_a.id}/jobs/{world.job_a.id}/log"
+        ).status_code
+        == 403
+    )
+
+    _as(api_client, world, "alice")
+    assert api_client.post(base).status_code == 200
+    _as(api_client, world, "viewer")
+    response = api_client.get(f"{base}/analysis")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["line_count"] == 4
+    assert body["sections"] == ["Run tests"]
+    assert body["error_count"] == 1
+    assert body["exit_codes"] == [1]
+    assert body["first_signal_line"] == 2
+    assert body["truncated"] is False
+    kinds = [signal["kind"] for signal in body["signals"]]
+    assert kinds == ["test_failure", "error_marker", "exit_code"]
+    assert body["signals"][0]["section"] == "Run tests"
+    assert body["signals"][0]["timestamp"].startswith("2026-01-01T10:00:01")
+    assert "storage_key" not in body
+
+
+def test_log_analysis_requires_auth_and_tenant_scope(
+    api_client: TestClient,
+    world: World,
+    github_app_client: FakeGitHubAppClient,
+) -> None:
+    github_app_client.job_logs[(world.repo_a.full_name, world.job_a.github_job_id)] = (
+        b"FAILED tests/test_x.py::test_y\n"
+    )
+    url = f"/api/v1/repositories/{world.repo_a.id}/jobs/{world.job_a.id}/log/analysis"
+    assert api_client.get(url).status_code == 401
+
+    _as(api_client, world, "alice")
+    assert (
+        api_client.post(
+            f"/api/v1/repositories/{world.repo_a.id}/jobs/{world.job_a.id}/log"
+        ).status_code
+        == 200
+    )
+    assert api_client.get(url).status_code == 200
+
+    _as(api_client, world, "bob")
+    assert api_client.get(url).status_code == 404
+    assert (
+        api_client.get(
+            f"/api/v1/repositories/{world.repo_a.id}/jobs/{world.job_b.id}/log/analysis"
+        ).status_code
+        == 404
+    )
+
+
+def test_log_analysis_returns_410_for_expired_log(
+    api_client: TestClient,
+    world: World,
+    github_app_client: FakeGitHubAppClient,
+    db_factory: sessionmaker[Session],
+) -> None:
+    github_app_client.job_logs[(world.repo_a.full_name, world.job_a.github_job_id)] = (
+        b"FAILED test\n"
+    )
+    _as(api_client, world, "alice")
+    base = f"/api/v1/repositories/{world.repo_a.id}/jobs/{world.job_a.id}/log"
+    assert api_client.post(base).status_code == 200
+
+    with db_factory() as db:
+        log = db.scalar(select(WorkflowLog).where(WorkflowLog.workflow_job_id == world.job_a.id))
+        assert log is not None
+        log.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+
+    response = api_client.get(f"{base}/analysis")
+    assert response.status_code == 410
+    assert response.json()["error"]["code"] == "log_expired"
+
+
 # --- service-level tests ----------------------------------------------------
 
 
