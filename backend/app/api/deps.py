@@ -30,6 +30,7 @@ from app.models.github import Repository
 from app.models.organization import Organization, OrganizationMember
 from app.models.session import UserSession
 from app.models.user import User
+from app.orchestration.dispatcher import TaskDispatcher
 from app.repositories.github_repositories import get_repository_for_user
 from app.repositories.organizations import get_membership
 from app.security.permissions import role_at_least
@@ -174,3 +175,11 @@ def require_repository_role(minimum):
         return RepositoryAccess(repository=repository, membership=membership)
 
     return dependency
+
+
+def get_task_dispatcher(request: Request) -> TaskDispatcher | None:
+    """Return the app-level task dispatcher (None in inline mode)."""
+    return request.app.state.task_dispatcher
+
+
+TaskDispatcherDep = Annotated[TaskDispatcher | None, Depends(get_task_dispatcher)]

@@ -5,12 +5,13 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-10 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-11 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
-> hypotheses are implemented and tested. Background workers, the frontend and
-> deployment are not implemented yet. See
+> hypotheses, and Celery/Redis investigation orchestration with durable jobs,
+> retries, recovery and scheduled log purge are implemented and tested. The
+> frontend and deployment are not implemented yet. See
 > [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
@@ -22,6 +23,7 @@ diagnosis instead of a single guessed root cause.
 | Validation / settings | Pydantic v2, pydantic-settings |
 | Database | PostgreSQL 16 |
 | ORM / migrations | SQLAlchemy 2.0, Alembic, psycopg 3 |
+| Background jobs | Celery 5.7 + Redis 7 (broker only; PostgreSQL is source of truth) |
 | Tests | Pytest, HTTPX/TestClient, pytest-cov |
 | Quality | Ruff, mypy |
 | Local infrastructure | Docker Compose |
@@ -36,6 +38,7 @@ ci-failure-investigator/
 │   │   ├── core/           # config, logging, exceptions, dependencies
 │   │   ├── db/             # declarative base, engine/session factories
 │   │   ├── models/         # SQLAlchemy models
+│   │   ├── orchestration/  # Celery app, tasks, dispatcher, worker context
 │   │   ├── repositories/   # tenant-scoped queries
 │   │   ├── schemas/        # Pydantic request/response contracts
 │   │   ├── security/       # tokens, crypto, webhook HMAC, log redaction
@@ -46,7 +49,7 @@ ci-failure-investigator/
 │   └── tests/              # unit + integration
 ├── docs/                   # architecture, database, security, ADRs
 ├── infrastructure/         # deployment assets (later phases)
-├── docker-compose.yml      # local PostgreSQL
+├── docker-compose.yml      # local PostgreSQL + Redis
 └── .env.example
 ```
 
@@ -70,10 +73,11 @@ cd ci-failure-investigator
 # 1. Local configuration (never commit .env)
 cp .env.example .env
 #    Replace POSTGRES_PASSWORD and the password inside DATABASE_URL.
+#    Replace REDIS_PASSWORD and the password inside REDIS_URL.
 #    They must match. Suggested: openssl rand -hex 16
 chmod 600 .env
 
-# 2. PostgreSQL 16 on 127.0.0.1:5432
+# 2. PostgreSQL 16 (127.0.0.1:5432) and Redis 7 (127.0.0.1:6379)
 docker compose up -d
 docker compose ps          # wait for "healthy"
 
@@ -83,11 +87,26 @@ uv sync
 
 # 4. Apply migrations
 uv run alembic upgrade head
-uv run alembic current     # -> d72dbc5f7c30 (head)
+uv run alembic current     # -> 8b6f4c2a91d3 (head)
 
-# 5. Run the API
+# 5. Run the API (inline orchestration by default)
 uv run uvicorn app.main:app --reload --port 8000
 ```
+
+To enable queued investigations, set `ORCHESTRATION_BACKEND=celery` and
+`REDIS_URL` (for example in `.env`), then run a worker and Beat scheduler in
+separate terminals from `backend/`:
+
+```bash
+uv run celery -A app.orchestration.celery_app:celery_app worker -Q investigations --loglevel=INFO
+uv run celery -A app.orchestration.celery_app:celery_app beat --loglevel=INFO
+```
+
+Celery mode auto-enqueues failed workflow runs (completed with a failed
+conclusion) only for repositories with monitoring enabled and non-suspended
+installations. Broker failure never fails a webhook; the durable job remains
+queued for recovery. Production requires `ORCHESTRATION_BACKEND=celery` and
+`REDIS_URL`; eager execution is rejected in production.
 
 Open <http://127.0.0.1:8000/docs> for Swagger UI.
 
@@ -114,6 +133,16 @@ project-root `.env` (a `backend/.env` overrides it). Nothing is hardcoded.
 | `LOG_PARSE_MAX_LINE_CHARS` | no | `16384` | Per-line cap while parsing stored logs into signals. |
 | `LOG_RESPONSE_MAX_BYTES` | no | `1000000` | Maximum log bytes returned by the read endpoint. |
 | `LOG_RETENTION_DAYS` | no | `30` | Expiry written to each stored log's metadata. |
+| `ORCHESTRATION_BACKEND` | no | `inline` | `inline` (synchronous manual path) or `celery` (required in production). |
+| `REDIS_URL` | when celery | - | Redis broker URL (`redis://`/`rediss://`, `SecretStr`); required for non-eager Celery. |
+| `CELERY_TASK_QUEUE` | no | `investigations` | Queue name for all orchestration tasks. |
+| `CELERY_TASK_ALWAYS_EAGER` | no | `false` | Test-only inline task execution; rejected in production. |
+| `INVESTIGATION_MAX_ATTEMPTS` | no | `3` | Maximum attempts before a job is marked `failed`. |
+| `INVESTIGATION_RETRY_BASE_SECONDS` / `INVESTIGATION_RETRY_MAX_SECONDS` | no | `15` / `300` | Exponential retry backoff bounds. |
+| `INVESTIGATION_TASK_SOFT_TIME_LIMIT_SECONDS` / `INVESTIGATION_TASK_TIME_LIMIT_SECONDS` | no | `120` / `180` | Celery task soft/hard time limits. |
+| `INVESTIGATION_REQUEUE_AFTER_SECONDS` / `INVESTIGATION_STALE_TIMEOUT_SECONDS` | no | `600` / `900` | Recovery timings for stuck queued/running jobs. |
+| `INVESTIGATION_RECOVERY_INTERVAL_SECONDS` | no | `120` | Beat schedule interval for stale-job recovery. |
+| `LOG_PURGE_INTERVAL_MINUTES` / `LOG_PURGE_BATCH_SIZE` / `LOG_PURGE_MAX_BATCHES` | no | `60` / `100` / `10` | Scheduled expired-log purge settings. |
 
 GitHub OAuth, GitHub App, webhook and S3 settings are documented with defaults
 and comments in [.env.example](.env.example) and
@@ -138,7 +167,9 @@ and comments in [.env.example](.env.example) and
 | `POST` | `/api/v1/repositories/{id}/runs/{run_id}/logs` | Fetch failed-job logs for a run |
 | `GET/POST` | `/api/v1/repositories/{id}/jobs/{job_id}/log` | Read redacted log / fetch from GitHub |
 | `GET` | `/api/v1/repositories/{id}/jobs/{job_id}/log/analysis` | Deterministic parsed log signals |
-| `GET/POST` | `/api/v1/repositories/{id}/runs/{run_id}/investigation` | Read / trigger deterministic classification, comparison, evidence and hypotheses |
+| `GET/POST` | `/api/v1/repositories/{id}/runs/{run_id}/investigation` | Read / trigger deterministic classification, comparison, evidence and hypotheses (manual/inline path) |
+| `POST` | `/api/v1/repositories/{id}/runs/{run_id}/investigation/queue` | Enqueue a durable investigation job (`force`, `retry_failed`; developer) |
+| `GET` | `/api/v1/repositories/{id}/runs/{run_id}/investigation/status` | Read investigation job status (viewer) |
 | `POST` | `/api/v1/webhooks/github` | HMAC-verified GitHub webhook receiver |
 
 Errors use one envelope: `{"error": {"code": "...", "message": "...", "details": [...]}}`.
@@ -157,7 +188,8 @@ uv run alembic downgrade -1
 
 The core domain schema (18 tables) is created by
 `35845be52e60_add_core_domain_schema`; later migrations add auth sessions and
-GitHub App linking columns (current head `d72dbc5f7c30`). Schema changes are
+GitHub App linking columns and investigation job failure counts (current head
+`8b6f4c2a91d3`). Schema changes are
 **never** applied by `Base.metadata.create_all()` at runtime.
 
 ## Tests
@@ -190,6 +222,9 @@ uvx bandit -r app
 | `/health` is 200 but `/health/ready` is 503 | API is up, PostgreSQL is down. Check `docker compose ps`. |
 | `password authentication failed` | The password in `DATABASE_URL` and `POSTGRES_PASSWORD` differ, or the volume was created with the old password (`docker compose down -v` destroys local data). |
 | `alembic: command not found` | Run migrations through `uv run alembic ...` from `backend/`. |
+| `503 orchestration_not_configured` on queue endpoint | `ORCHESTRATION_BACKEND=inline`; set `celery` + `REDIS_URL` and run a worker. |
+| Queue endpoint/job shows `queue_unavailable` | Redis is down or credentials differ; check `docker compose ps` and `REDIS_URL`; recovery re-publishes stale queued jobs. |
+| Celery worker cannot connect | Worker must load the same `.env` (`REDIS_URL` matching `REDIS_PASSWORD`); run from `backend/` with `ORCHESTRATION_BACKEND=celery`. |
 
 ## Documentation
 

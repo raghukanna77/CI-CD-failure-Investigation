@@ -17,9 +17,10 @@ from app.api.deps import (
     LogStorageDep,
     RepositoryAccess,
     SettingsDep,
+    TaskDispatcherDep,
     require_repository_role,
 )
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, OrchestrationNotConfiguredError
 from app.models.enums import ComparisonType, OrganizationRole
 from app.repositories import investigations as investigation_repo
 from app.repositories import workflows as workflow_repo
@@ -28,8 +29,13 @@ from app.schemas.investigations import (
     FailureClassificationOut,
     HistoricalComparisonOut,
     HypothesisEvidenceOut,
+    InvestigationJobOut,
     InvestigationReportOut,
     RootCauseHypothesisOut,
+)
+from app.services.investigation_jobs import (
+    enqueue_investigation,
+    publish_investigation_tasks,
 )
 from app.services.investigations import classify_run
 
@@ -121,7 +127,12 @@ def _report_out(report) -> InvestigationReportOut:
 @router.post(
     "/{repository_id}/runs/{run_id}/investigation",
     response_model=InvestigationReportOut,
-    summary="Classify a workflow run deterministically",
+    summary="Classify a workflow run deterministically (inline/manual path)",
+    description=(
+        "Runs the bounded deterministic investigation synchronously in the API "
+        "process for explicit manual use. Automatic webhook investigations and "
+        "`POST .../investigation/queue` use Celery workers in production."
+    ),
 )
 def classify_workflow_run(
     run_id: uuid.UUID,
@@ -143,6 +154,63 @@ def classify_workflow_run(
     )
     db.commit()
     return _report_out(report)
+
+
+@router.post(
+    "/{repository_id}/runs/{run_id}/investigation/queue",
+    response_model=InvestigationJobOut,
+    status_code=202,
+    summary="Queue an asynchronous investigation for a workflow run",
+    description=(
+        "Creates or reuses the durable investigation job row and publishes a "
+        "Celery task. Duplicate requests while a job is queued/running are "
+        "idempotent. Requires ORCHESTRATION_BACKEND=celery."
+    ),
+)
+def queue_workflow_run_investigation(
+    run_id: uuid.UUID,
+    access: DeveloperRepository,
+    db: DbSession,
+    settings: SettingsDep,
+    dispatcher: TaskDispatcherDep,
+    force: bool = False,
+) -> InvestigationJobOut:
+    if not settings.celery_enabled or dispatcher is None:
+        raise OrchestrationNotConfiguredError()
+    run = workflow_repo.get_run(db, access.repository.id, run_id)
+    if run is None:
+        raise NotFoundError("Workflow run not found.")
+    result = enqueue_investigation(
+        db,
+        run=run,
+        settings=settings,
+        force=force,
+        retry_failed=True,
+    )
+    db.commit()
+    if result.task is not None:
+        publish_investigation_tasks(db, dispatcher, (result.task,))
+        db.refresh(result.job)
+    return InvestigationJobOut.model_validate(result.job)
+
+
+@router.get(
+    "/{repository_id}/runs/{run_id}/investigation/status",
+    response_model=InvestigationJobOut,
+    summary="Get investigation job status for a workflow run",
+)
+def get_workflow_run_investigation_status(
+    run_id: uuid.UUID,
+    access: ViewerRepository,
+    db: DbSession,
+) -> InvestigationJobOut:
+    run = workflow_repo.get_run(db, access.repository.id, run_id)
+    if run is None:
+        raise NotFoundError("Workflow run not found.")
+    job = investigation_repo.get_job_for_run(db, run.id)
+    if job is None:
+        raise NotFoundError("No investigation job exists for this run.")
+    return InvestigationJobOut.model_validate(job)
 
 
 @router.get(

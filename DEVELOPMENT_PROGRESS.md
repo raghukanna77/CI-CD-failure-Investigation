@@ -1,6 +1,6 @@
 # Development progress
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 ## Phase status
 
@@ -17,8 +17,8 @@ Last updated: 2026-12-22
 | 8 | Failure classification | **Complete** |
 | 9 | Historical comparison | **Complete** |
 | 10 | Evidence & root-cause hypotheses | **Complete** |
-| 11 | Investigation orchestration (Celery/Redis) | Not started |
-| 12 | Frontend application | Not started |
+| 11 | Investigation orchestration (Celery/Redis) | **Complete** |
+| 12 | Frontend application | Next |
 | 13 | API design & documentation | Not started |
 | 14 | Testing & quality engineering | Not started |
 | 15 | Security hardening | In progress (continuous) |
@@ -762,6 +762,156 @@ uvx bandit -r app                    -> 0 issues, 0 files skipped
 - Investigation execution remains synchronous; Celery/Redis workers and
   webhook-triggered enqueueing arrive in Phase 11.
 
+## Phase 11 - investigation orchestration (Celery + Redis) (complete)
+
+### Implemented
+
+- Dependencies: `celery>=5.4,<6.0` (resolved 5.7.0) and `redis>=5,<7.0`
+  (resolved 6.4.0). Redis is a **broker only** (`result_backend=None`,
+  `task_ignore_result=True`); PostgreSQL `investigation_jobs` remains the
+  source of truth for job state, retries, reports and recovery.
+- Settings (`app/core/config.py`) and `.env.example`:
+  - `ORCHESTRATION_BACKEND=inline|celery` (default `inline`; production
+    requires `celery`), `REDIS_URL` (`SecretStr`, `redis://` or `rediss://`,
+    hidden in errors/repr), `CELERY_TASK_QUEUE=investigations`,
+    `CELERY_TASK_ALWAYS_EAGER=false` (rejected in production).
+  - Retry/timeout/recovery bounds: `INVESTIGATION_MAX_ATTEMPTS` (3),
+    `INVESTIGATION_RETRY_BASE_SECONDS` (15),
+    `INVESTIGATION_RETRY_MAX_SECONDS` (300),
+    `INVESTIGATION_TASK_SOFT_TIME_LIMIT_SECONDS` (120),
+    `INVESTIGATION_TASK_TIME_LIMIT_SECONDS` (180),
+    `INVESTIGATION_REQUEUE_AFTER_SECONDS` (600),
+    `INVESTIGATION_STALE_TIMEOUT_SECONDS` (900),
+    `INVESTIGATION_RECOVERY_INTERVAL_SECONDS` (120).
+  - Scheduled purge bounds: `LOG_PURGE_INTERVAL_MINUTES` (60),
+    `LOG_PURGE_BATCH_SIZE` (100), `LOG_PURGE_MAX_BATCHES` (10).
+  - Validation rejects unsafe queue names, invalid Redis URLs/ports/whitespace,
+    retry base > max, soft >= hard, stale <= hard, eager in production,
+    production without Celery/Redis, and Celery without `REDIS_URL` unless
+    eager.
+- Migration `8b6f4c2a91d3_add_investigation_failure_count.py` adds
+  `investigation_jobs.failure_count`; applied to the main and test databases.
+- `app/orchestration/`:
+  - `celery_app.py`: explicit per-app task registration (`shared=False`, no
+    duplicate task names across app instances), JSON-only serializers/content,
+    UTC, `task_acks_late`, `task_reject_on_worker_lost`,
+    `worker_prefetch_multiplier=1`, task routes to the configured queue,
+    soft/hard time limits and Celery Beat schedules for expired-log purge and
+    stale-investigation recovery. Module-level `celery_app` entrypoint for
+    `celery -A app.orchestration.celery_app:celery_app worker|beat`.
+  - `dispatcher.py`: `TaskDispatcher` protocol, `CeleryTaskDispatcher`
+    (`app.tasks[...].apply_async` so eager mode and tests need no broker) and
+    `build_task_dispatcher` (returns `None` in inline mode).
+  - `tasks.py`: module-level `investigate_run`, `purge_expired_logs` and
+    `recover_stale_investigations` tasks with bounded exponential retry
+    backoff, safe retry exception (error codes only, never exception text),
+    batched purge capped by `LOG_PURGE_MAX_BATCHES`, and recovery that commits
+    the recovery plan before re-publishing tasks.
+  - `worker.py`: cached per-settings worker context (engine/session factory,
+    log storage, settings).
+- Durable job lifecycle (`app/services/investigation_jobs.py`):
+  - API/webhook creates a `QUEUED` `investigation_jobs` row with a fresh task
+    id before publishing; the transaction is committed before publishing.
+  - Idempotent enqueue: duplicate requests/webhook deliveries reuse the job;
+    completed jobs are not re-run unless `force=True`; failed jobs can be
+    re-queued with `retry_failed=True`; forcing while a fresh `RUNNING` job
+    exists returns `409`.
+  - Publishing failure leaves the job `QUEUED` with `task_id=None` and
+    `error_code=queue_unavailable` (generic message; broker details never
+    persisted or returned); recovery re-publishes stuck queued jobs.
+  - Workers lock the job row (`SELECT ... FOR UPDATE`), skip concurrent/current
+    jobs, ignore tasks for missing or final-state jobs (`not_queued`), and
+    never let broker redelivery of a completed job re-run it, even with a
+    forced task. Only a manual forced synchronous request (`task_id=None`) may
+    re-run a completed job.
+  - Failures increment `failure_count` and return to `QUEUED` until
+    `max_attempts`, then mark `FAILED` with generic `investigation_failed`
+    message. Stale `RUNNING` jobs are counted as failed attempts and requeued
+    or marked `FAILED` (`stale_timeout`) at the limit; stale `QUEUED` jobs get
+    fresh task ids. Exception text, stack traces and broker details are never
+    stored or returned.
+- Refactored `app/services/investigations.py` to expose `persist_report` while
+  keeping synchronous `classify_run` behavior for the manual/inline path.
+- API (`app/api/v1/investigations.py`):
+  - `POST /api/v1/repositories/{id}/runs/{run_id}/investigation/queue`
+    (developer; query `force`, `retry_failed`; `202` with job status;
+    `503 orchestration_not_configured` in inline mode; `409` forced while
+    running; tenant-scoped `404`).
+  - `GET /api/v1/repositories/{id}/runs/{run_id}/investigation/status`
+    (viewer; tenant-scoped `404`).
+  - `InvestigationJobOut` exposes `id`, `workflow_run_id`, `status`, `attempt`,
+    `max_attempts`, `failure_count`, `queued_at`, `started_at`,
+    `completed_at`, `error_code`, `error_message`; never `task_id`.
+  - Existing synchronous `GET/POST .../investigation` retained for
+    manual/inline use.
+- Webhooks (`app/services/webhooks.py`, `app/api/v1/webhooks.py`): completed
+  `workflow_run` events with a failed conclusion auto-enqueue investigations
+  only when Celery is enabled, repository `monitoring_enabled` is true and
+  the installation is not suspended. Tasks are published only after the
+  webhook transaction commits; broker failure still returns `202 processed`
+  and leaves the durable job recoverable.
+- Docker Compose adds a password-protected Redis 7 service bound to
+  `127.0.0.1:6379` with AOF persistence, healthcheck and named volume.
+  `REDIS_PASSWORD` and `REDIS_URL` were added locally to the git-ignored
+  `.env`; `.env.example` documents them.
+
+### Tests
+
+- `tests/unit/test_orchestration.py`: Celery config/routes/beat/task
+  registration, repeated-app isolation, inline memory broker behavior,
+  dispatcher eager execution, invalid task ids, retry backoff/cap/exhaustion,
+  purge batching/cap, recovery commit-then-publish ordering, cached worker
+  context.
+- `tests/integration/test_orchestration_jobs.py`: enqueue idempotency/force/
+  retry-failed/running conflict, publish failure and recovery, execution
+  completion and duplicate-delivery idempotency, missing run/concurrent skip,
+  forged/unqueued task rejection, bounded retries with no exception leakage,
+  stale RUNNING/QUEUED recovery, dispatch-failure matching, expired-log purge
+  with real storage, recovery task with real DB and fake dispatcher.
+- `tests/integration/test_orchestration_api.py`: queue/status happy paths,
+  broker failure/retry, auth/RBAC/tenant scope, inline `503`, forced-running
+  `409`.
+- `tests/integration/test_webhooks.py`: monitored failed-run auto-enqueue,
+  delivery idempotency, monitoring/suspension/conclusion filters, broker
+  failure behavior.
+- `tests/unit/test_config.py`: Redis URL/queue/retry/timeout validation and
+  production/eager rules.
+
+### Verification
+
+```text
+uv run ruff format --check app tests -> 124 files already formatted
+uv run ruff check app tests          -> All checks passed!
+uv run mypy app                      -> Success: no issues found in 86 source files
+uv run pytest                        -> 451 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit    -> No known vulnerabilities found
+uvx bandit -q -r app                 -> 0 issues, 0 files skipped
+uv run alembic current               -> 8b6f4c2a91d3 (head) on main and cifi_test
+uv run alembic check                 -> No new upgrade operations detected.
+```
+
+Real broker smoke test (local Redis 7 container, healthy, `PONG`; Celery
+worker connected to `redis://:**@127.0.0.1:6379/0`): published a task for a
+non-existent run UUID through `CeleryTaskDispatcher`; the worker received and
+executed `ci_failure_investigator.investigate_run` in 0.138s and returned
+`{'status': 'missing', 'error_code': ''}` (no job/report state created).
+Full worker-driven end-to-end investigation execution is covered by eager/fake
+dispatcher integration tests; live GitHub credentials remain unavailable, so
+end-to-end GitHub auto-enqueue against a real webhook was not run.
+
+### Not done in Phase 11 (tracked)
+
+- Rate limiting (Redis-backed) is not implemented yet; tracked for Phase 15.
+- Audit events with actor attribution for investigation transitions remain
+  unimplemented (T07 partial).
+- Single queue (`investigations`) for all three task classes; per-tenant quotas
+  and queue splitting are deferred.
+- No dedicated worker/beat containers yet (Phase 17); commands are documented
+  for local use.
+- Real GitHub OAuth/App credentials and live S3 remain unavailable (fakes/
+  injected clients only); full end-to-end webhook -> worker -> report against
+  GitHub has not been run.
+
 ## Security integration
 
 ### Threat model
@@ -770,19 +920,22 @@ uvx bandit -r app                    -> 0 issues, 0 files skipped
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T08 (secret
 leakage via logs/errors), T09 (tenant isolation across org/member/repo/run/job/
-log/investigation endpoints), T10 (pattern-based log secret redaction before
-storage; evidence messages use redacted bounded excerpts), T11 (tokens never
-exposed), T12 (health payload disclosure), T16 (SQL injection by construction),
-T22 (installation hijacking); T06 partial (backend ANSI/control stripping and
-bounded evidence messages; frontend rendering pending); T07 partial
-(investigation rows/engine version/evidence/hypotheses exist; no audit
-events/actor attribution); T13 partial (ingestion size/line/fan-out caps,
-bounded parser, classifier, comparison baseline bounds and evidence caps;
-worker limits pending); T14 mitigated by design (no archive extraction; local
-storage path guards); T15 partial (body caps + webhook HMAC; rate limiting
-planned Phase 11/15); T19 partial (deterministic parser/classifier/comparison/
-evidence/hypotheses treat log text as data; hypothesis descriptions never echo
-excerpts; LLM adapter not built).
+log/investigation/queue/status endpoints), T10 (pattern-based log secret
+redaction before storage; evidence messages use redacted bounded excerpts),
+T11 (tokens never exposed), T12 (health payload disclosure), T13 (ingestion/
+parser/classifier/comparison/evidence bounds plus worker time limits, retry
+bounds, stale recovery and batched purge), T16 (SQL injection by construction),
+T22 (installation hijacking), T23 (broker/task-input hardening: JSON-only
+broker, no result backend, loopback password-protected Redis, durable job row
+required before a worker task can act, no secrets/exception details in job
+errors); T06 partial (backend ANSI/control stripping and bounded evidence
+messages; frontend rendering pending); T07 partial (investigation jobs/
+reports/engine version/evidence/hypotheses exist; no audit events/actor
+attribution); T14 mitigated by design (no archive extraction; local storage
+path guards); T15 partial (body caps + webhook HMAC + post-commit queue
+handoff; rate limiting planned Phase 15); T18 planned (Phase 17); T19 partial
+(deterministic parser/classifier/comparison/evidence/hypotheses treat log text
+as data; hypothesis descriptions never echo excerpts; LLM adapter not built).
 
 ### Baseline scans
 
@@ -802,8 +955,9 @@ results: 0
    Comes from the installed FastAPI/Starlette combination, not project code.
 2. `gh` CLI is missing; only needed for GitHub App setup.
 3. Home-directory git repo contains this project as an untracked directory.
-4. `docker-compose.yml` currently defines PostgreSQL only; Redis arrives in
-   Phase 11 when a broker is required.
+4. `docker-compose.yml` defines PostgreSQL and Redis; worker/beat processes
+   must be started separately (`celery -A app.orchestration.celery_app:celery_app
+   worker|beat`) and are not yet containerized (Phase 17).
 5. `pytest` collection of DB tests requires `TEST_DATABASE_URL`; without it
    those tests are skipped (by design).
 
@@ -814,17 +968,18 @@ results: 0
 | No backend `Dockerfile` | App runs from uv locally | Phase 17 |
 | No CI workflow | Workflows arrive with Docker/CI phase | Phase 18 |
 | No `import-linter` boundary enforcement | Modules still small | Phase 12+ |
-| No rate limiting | Not publicly exposed | Phase 11/15 |
-| Webhook processing is synchronous | Acceptable at current volume; queue arrives with Celery | Phase 11 |
-| Installation token cache is per process | One token per worker; acceptable single process | Phase 11/17 |
+| No rate limiting | Not publicly exposed; Redis-backed limits deferred | Phase 15 |
+| Webhook metadata ingestion is synchronous | Investigation execution is handed off to the queue after commit; burst handling/rate limiting pending | Phase 15/17 |
+| Installation token cache is per process | Each API/worker process mints its own token; acceptable at current scale | Phase 17 |
 | S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
-| Expired-log purge not scheduled | Service function exists; no worker yet | Phase 11 |
 | Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
 | Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request; evidence excerpts are persisted from parsed signals | Continuous, documented |
 | Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped, redacted log excerpts inherit log sensitivity; never storage keys or raw log bodies | Phase 12/15 (retention/redaction review) |
 | Optional LLM explanation adapter not built | Deterministic engine is fully functional; no LLM dependency/credential needed | Opt-in future |
-| Historical comparison parses baseline logs synchronously | Bounded to 3 baselines x 50 jobs x 20 logs; request holds DB connection | Phase 11 (Celery) |
-| Investigation execution is synchronous | Request holds DB connection during classification/comparison/evidence; bounded by log caps | Phase 11 (Celery) |
+| Historical comparison parses baseline logs within a worker attempt | Bounded to 3 baselines x 50 jobs x 20 logs; subject to task soft/hard time limits | Continuous, documented |
+| Inline synchronous investigate endpoint remains | Manual fallback for local development; production requires `ORCHESTRATION_BACKEND=celery` | Continuous, documented |
+| Real worker end-to-end tested with missing-run smoke task only | Integration tests use eager/fake dispatcher against real PostgreSQL; real broker path verified for publish/consume/execute safely | Phase 17 staging |
+| No audit events/actor attribution for investigation transitions | Durable job state machine and reports exist; audit log table not yet written by these routes | Phase 15 |
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
 
 ## Outstanding decisions
@@ -834,7 +989,9 @@ results: 0
 2. **Session/auth strategy** - **decided**: server-side opaque sessions
    (revocable, hashed at rest) + GitHub OAuth; GitHub user tokens encrypted at
    rest, never in browser storage.
-3. **Celery topology** - one queue vs queues per task class (Phase 11).
+3. **Celery topology** - **decided**: single default queue (`investigations`,
+   configurable via `CELERY_TASK_QUEUE`) with explicit task routes for all
+   three task classes; split/priority queues deferred until load requires it.
 4. **LLM provider adapter** - optional; deterministic engine authoritative
    (Phase 10+).
 5. **Retention defaults** - **decided**: 30 days (`LOG_RETENTION_DAYS`),
@@ -842,26 +999,16 @@ results: 0
 
 ## Next implementation task
 
-**Phase 11 - Investigation orchestration (Celery + Redis)**:
+**Phase 12 - Frontend application**:
 
-1. Add Redis broker/result backend configuration (`REDIS_URL`, production
-   validation, Docker Compose Redis service bound to loopback) with Celery app,
-   task routing and worker/beat entrypoints; keep FastAPI process free of
-   blocking investigation work.
-2. Move investigation execution into idempotent Celery tasks (`investigate_run`)
-   with DB-backed status transitions (`pending`/`queued`/`running`/`completed`/
-   `failed`/`cancelled`), `task_id`, bounded retries (`max_attempts`), per-task
-   time limits, and safe error codes/messages (no secrets).
-3. Enqueue investigations from webhook `workflow_run`/`workflow_job` events for
-   `monitoring_enabled` repositories only; keep the synchronous POST endpoint
-   either as bounded inline fallback or enqueue-and-return status (decide and
-   document API contract); add task status endpoint if needed.
-4. Schedule periodic jobs: purge expired logs and reconciliation/retry of stuck
-   investigation jobs; ensure Redis is used only for queueing and PostgreSQL
-   remains the source of truth.
-5. Tests: Celery eager-mode/task tests with fake broker, idempotent duplicate
-   delivery/enqueue, retry/failure transitions, monitoring filter, webhook
-   enqueue, scheduled purge, API status/RBAC/tenant scoping and Redis-optional
-   test setup (no external Redis required for unit tests if possible).
-6. Update Docker Compose, `.env.example`, threat model (T07/T13/T15/T18),
-   security architecture, progress docs and changelog.
+1. Build the React frontend (repository onboarding/monitoring, run list and
+   detail, log viewer with safe text rendering of redacted logs/evidence,
+   investigation report with classification/comparison/evidence/hypotheses,
+   queued job status and manual queue/retry controls).
+2. Add CSRF protection for cookie-authenticated mutations, align CORS/CSP for
+   the frontend origin, and keep secrets/installation tokens out of browser
+   storage.
+3. Add frontend tests (component/unit and E2E foundations) and integrate with
+   backend APIs; document setup, environment variables and `npm audit`/lint.
+4. Update docs, threat model (T06/T21), security architecture, progress and
+   changelog.

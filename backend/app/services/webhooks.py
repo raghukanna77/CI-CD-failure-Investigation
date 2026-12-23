@@ -20,9 +20,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.analysis.comparison import FAILED_CONCLUSIONS
+from app.core.config import Settings
 from app.models.enums import AccountType, WebhookStatus
 from app.models.github import Repository
 from app.models.webhook import WebhookDelivery
+from app.models.workflow import WorkflowRun
+from app.orchestration.dispatcher import InvestigationTask
 from app.repositories.github_installations import (
     get_installation_by_github_id,
     list_repositories_by_github_id,
@@ -35,6 +39,7 @@ from app.schemas.webhooks import (
     WorkflowRunData,
     WorkflowRunEventPayload,
 )
+from app.services.investigation_jobs import enqueue_investigation
 from app.services.workflow_ingestion import (
     find_workflow_run,
     upsert_workflow_job,
@@ -54,10 +59,16 @@ class WebhookPayloadError(Exception):
 class WebhookOutcome:
     delivery: WebhookDelivery | None
     duplicate: bool
+    pending_tasks: tuple[InvestigationTask, ...] = ()
 
 
 def process_webhook_delivery(
-    db: Session, *, event_type: str, delivery_id: str, payload: dict
+    db: Session,
+    *,
+    event_type: str,
+    delivery_id: str,
+    payload: dict,
+    settings: Settings | None = None,
 ) -> WebhookOutcome:
     action, repository_full_name = _summarise_payload(payload)
     row = WebhookDelivery(
@@ -69,21 +80,25 @@ def process_webhook_delivery(
         status=WebhookStatus.PROCESSING,
         attempts=1,
     )
+    pending: list[InvestigationTask] = []
+    db.info["pending_investigation_tasks"] = pending
     db.add(row)
     try:
         db.flush()
     except IntegrityError:
         db.rollback()
+        db.info.pop("pending_investigation_tasks", None)
         logger.info("Duplicate webhook delivery ignored (delivery_id=%s)", delivery_id)
         return WebhookOutcome(delivery=None, duplicate=True)
 
     try:
-        status = dispatch_event(db, event_type=event_type, payload=payload)
+        status = dispatch_event(db, event_type=event_type, payload=payload, settings=settings)
     except WebhookPayloadError as exc:
         row.status = WebhookStatus.FAILED
         row.error_message = str(exc)[:500]
         row.processed_at = datetime.now(UTC)
         db.commit()
+        db.info.pop("pending_investigation_tasks", None)
         logger.warning(
             "Webhook delivery failed validation (delivery_id=%s, event=%s): %s",
             delivery_id,
@@ -93,6 +108,7 @@ def process_webhook_delivery(
         return WebhookOutcome(delivery=row, duplicate=False)
     except Exception:
         db.rollback()
+        db.info.pop("pending_investigation_tasks", None)
         logger.exception(
             "Webhook delivery raised an unexpected error (delivery_id=%s, event=%s)",
             delivery_id,
@@ -103,27 +119,32 @@ def process_webhook_delivery(
     row.status = status
     row.processed_at = datetime.now(UTC)
     db.commit()
+    pending_tasks = tuple(pending)
+    db.info.pop("pending_investigation_tasks", None)
     logger.info(
         "Webhook delivery handled (delivery_id=%s, event=%s, status=%s)",
         delivery_id,
         event_type,
         status.value,
     )
-    return WebhookOutcome(delivery=row, duplicate=False)
+    return WebhookOutcome(delivery=row, duplicate=False, pending_tasks=pending_tasks)
 
 
-def dispatch_event(db: Session, *, event_type: str, payload: dict) -> WebhookStatus:
+def dispatch_event(
+    db: Session,
+    *,
+    event_type: str,
+    payload: dict,
+    settings: Settings | None = None,
+) -> WebhookStatus:
     if event_type == "ping":
         return WebhookStatus.PROCESSED
     handler = _HANDLERS.get(event_type)
     if handler is None:
         return WebhookStatus.IGNORED
-    return handler(db, payload)
+    return handler(db, payload, settings)
 
 
-# PEP 695 generic syntax (UP047) is avoided here because Bandit's AST parser
-# cannot parse it and skips the whole file; a TypeVar keeps static analysis and
-# Bandit coverage.
 def _parse(model: type[ModelT], payload: dict) -> ModelT:  # noqa: UP047
     try:
         return model.model_validate(payload)
@@ -135,7 +156,7 @@ def _parse(model: type[ModelT], payload: dict) -> ModelT:  # noqa: UP047
         raise WebhookPayloadError(f"Invalid {model.__name__} payload (fields: {fields})") from None
 
 
-def _handle_installation(db: Session, payload: dict) -> WebhookStatus:
+def _handle_installation(db: Session, payload: dict, settings: Settings | None) -> WebhookStatus:
     event = _parse(InstallationEventPayload, payload)
     installation = get_installation_by_github_id(db, event.installation.id)
     if installation is None:
@@ -162,7 +183,9 @@ def _handle_installation(db: Session, payload: dict) -> WebhookStatus:
     return WebhookStatus.IGNORED
 
 
-def _handle_installation_repositories(db: Session, payload: dict) -> WebhookStatus:
+def _handle_installation_repositories(
+    db: Session, payload: dict, settings: Settings | None
+) -> WebhookStatus:
     event = _parse(InstallationRepositoriesEventPayload, payload)
     installation = get_installation_by_github_id(db, event.installation.id)
     if installation is None:
@@ -210,19 +233,36 @@ def _handle_installation_repositories(db: Session, payload: dict) -> WebhookStat
     return WebhookStatus.IGNORED
 
 
-def _handle_workflow_run(db: Session, payload: dict) -> WebhookStatus:
+def _handle_workflow_run(db: Session, payload: dict, settings: Settings | None) -> WebhookStatus:
     event = _parse(WorkflowRunEventPayload, payload)
     repository = _resolve_repository(db, event.installation.id, event.repository.id)
     if repository is None:
         return WebhookStatus.IGNORED
 
-    upsert_workflow_run(db, repository, event.workflow_run)
-    # Phase 11 will enqueue an investigation job here when the run completed
-    # with a failure conclusion and the repository has monitoring enabled.
+    run = upsert_workflow_run(db, repository, event.workflow_run)
+    if settings is not None and _should_auto_investigate(repository, run, settings):
+        result = enqueue_investigation(db, run=run, settings=settings)
+        if result.task is not None:
+            pending = db.info.setdefault("pending_investigation_tasks", [])
+            pending.append(result.task)
     return WebhookStatus.PROCESSED
 
 
-def _handle_workflow_job(db: Session, payload: dict) -> WebhookStatus:
+def _should_auto_investigate(
+    repository: Repository,
+    run: WorkflowRun,
+    settings: Settings,
+) -> bool:
+    return bool(
+        settings.celery_enabled
+        and repository.monitoring_enabled
+        and repository.installation.suspended_at is None
+        and run.status == "completed"
+        and (run.conclusion or "") in FAILED_CONCLUSIONS
+    )
+
+
+def _handle_workflow_job(db: Session, payload: dict, settings: Settings | None) -> WebhookStatus:
     event = _parse(WorkflowJobEventPayload, payload)
     repository = _resolve_repository(db, event.installation.id, event.repository.id)
     if repository is None:

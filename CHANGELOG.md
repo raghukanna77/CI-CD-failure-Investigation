@@ -105,6 +105,20 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - Architecture overview, database design, ADRs, threat model and skill
   verification record.
 
+- Investigation orchestration (Phase 11): Celery 5.7 + Redis 7 broker
+  (redis-py 6.4 client; broker only, no result backend), durable PostgreSQL-backed `investigation_jobs`
+  lifecycle (`pending`/`queued`/`running`/`completed`/`failed`; attempts,
+  `failure_count`; safe error codes), idempotent enqueue/force/retry and worker
+  locks, exponential bounded retries, soft/hard task limits, stale-job
+  recovery, scheduled batched expired-log purge, webhook auto-enqueue for
+  monitored failed runs, post-commit task publication with `queue_unavailable`
+  recovery, and queue/status API endpoints with RBAC and tenant scoping.
+- Migration `8b6f4c2a91d3` adds `investigation_jobs.failure_count`.
+- Docker Compose Redis 7 service (loopback, password, AOF, healthcheck, named
+  volume) and orchestration settings in `.env.example`.
+- Unit/integration tests for orchestration configuration, dispatcher, tasks,
+  job state machine, API, webhook auto-enqueue, purge and recovery.
+
 ### Security
 
 - `.env` is git-ignored and created with mode `600`.
@@ -132,21 +146,35 @@ versioning follows [Semantic Versioning](https://semver.org/).
   excerpts; evidence messages are control-stripped, bounded (<=500 chars)
   redacted excerpts from stored logs or deterministic metadata; report
   responses contain no storage keys or raw log content.
+- Worker tasks accept only identifiers/flags, require a pre-existing durable
+  job row in a queued/running state (`not_queued` otherwise), never store
+  broker/exception details in job errors, and never re-run a completed job on
+  broker redelivery (even with `force`); only a manual forced synchronous
+  request may rerun a completed job.
+- Redis is password-protected and bound to loopback in local Compose, uses
+  JSON-only serialization with no result backend, and Celery rejects eager mode
+  and missing `REDIS_URL` in production; Redis URLs are `SecretStr` with
+  scheme/host/port validation and hidden errors.
 - **Open:** CSRF token for browser mutations, rate limiting, CI scanning and
   container images; tracked in `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 
-- No background workers or frontend yet.
+- No frontend yet; background workers require Redis and separate Celery worker/beat processes once `ORCHESTRATION_BACKEND=celery` is enabled.
 - Parsed log signals are computed on demand; bounded redacted evidence
   excerpts are persisted in `evidence_items` and share the report/run
   lifecycle.
-- Historical comparison, classification and evidence/hypothesis generation run
-  synchronously on the request until Celery workers arrive in Phase 11;
-  baseline comparison is bounded to metadata and signal-kind deltas (no
-  semantic log similarity).
-- Webhook processing is synchronous and does not enqueue investigations until
-  Celery/Redis arrive in Phase 11.
+- Inline mode still runs classification, comparison and evidence/hypotheses
+  synchronously on the request; Celery mode offloads investigation execution
+  to workers with bounded retries/time limits (baseline comparison remains
+  bounded to metadata and signal-kind deltas, no semantic log similarity).
+- Webhook metadata ingestion remains synchronous; investigation tasks are
+  published after commit when Celery is enabled and the repository is
+  monitored. Rate limiting is still pending (Phase 15).
 - S3 storage is verified with a fake client only; live object-storage testing
-  and deployment wiring arrive in Phase 17. Expired-log purge is a service
-  function until worker scheduling exists.
+  and deployment wiring arrive in Phase 17. Expired-log purge runs on the
+  Celery Beat schedule (or via the service function).
+- Real Celery worker smoke-tested with local Redis for publish/consume/execute
+  (missing-run task); full GitHub -> webhook -> worker -> report has not been
+  run without real GitHub credentials. No dedicated worker/beat containers
+  yet (Phase 17).

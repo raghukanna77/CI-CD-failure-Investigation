@@ -59,7 +59,11 @@ def test_security_headers_are_present_on_health() -> None:
 
 
 def test_production_enables_hsts_and_disables_docs_by_default() -> None:
-    settings = _settings(environment="production")
+    settings = _settings(
+        environment="production",
+        orchestration_backend="celery",
+        redis_url="redis://localhost:6379/0",
+    )
     assert settings.docs_enabled_resolved is False
 
     with _client(settings) as client:

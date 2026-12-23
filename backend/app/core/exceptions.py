@@ -99,6 +99,11 @@ class GitHubAppNotConfiguredError(ServiceUnavailableError):
     message = "The GitHub App is not configured on this server."
 
 
+class OrchestrationNotConfiguredError(ServiceUnavailableError):
+    code = "orchestration_not_configured"
+    message = "Background task orchestration is not configured on this server."
+
+
 class DatabaseUnavailableError(ServiceUnavailableError):
     code = "database_unavailable"
     message = "The database is not reachable."

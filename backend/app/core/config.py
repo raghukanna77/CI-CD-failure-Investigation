@@ -14,9 +14,11 @@ Design notes
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -117,6 +119,24 @@ class Settings(BaseSettings):
     log_s3_use_ssl: bool = True
     log_s3_server_side_encryption: bool = True
 
+    # Background orchestration (Celery + Redis). Redis is only the broker:
+    # PostgreSQL remains the source of truth for investigation job state.
+    orchestration_backend: Literal["inline", "celery"] = "inline"
+    redis_url: SecretStr | None = None
+    celery_task_queue: str = "investigations"
+    celery_task_always_eager: bool = False
+    investigation_max_attempts: int = Field(default=3, ge=1, le=10)
+    investigation_retry_base_seconds: int = Field(default=15, ge=1, le=3600)
+    investigation_retry_max_seconds: int = Field(default=300, ge=1, le=86_400)
+    investigation_task_soft_time_limit_seconds: int = Field(default=120, ge=10, le=3600)
+    investigation_task_time_limit_seconds: int = Field(default=180, ge=20, le=7200)
+    investigation_requeue_after_seconds: int = Field(default=600, ge=30, le=86_400)
+    investigation_stale_timeout_seconds: int = Field(default=900, ge=60, le=86_400)
+    investigation_recovery_interval_seconds: int = Field(default=120, ge=30, le=3600)
+    log_purge_interval_minutes: int = Field(default=60, ge=5, le=1440)
+    log_purge_batch_size: int = Field(default=100, ge=1, le=1000)
+    log_purge_max_batches: int = Field(default=10, ge=1, le=100)
+
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
@@ -160,6 +180,17 @@ class Settings(BaseSettings):
     @property
     def webhook_configured(self) -> bool:
         return bool(self.github_webhook_secret and self.github_webhook_secret.get_secret_value())
+
+    @property
+    def redis_url_value(self) -> str | None:
+        if self.redis_url is None:
+            return None
+        value = self.redis_url.get_secret_value().strip()
+        return value or None
+
+    @property
+    def celery_enabled(self) -> bool:
+        return self.orchestration_backend == "celery"
 
     @property
     def github_private_key_pem(self) -> str | None:
@@ -247,6 +278,51 @@ class Settings(BaseSettings):
         if bool(self.log_s3_access_key_id) != bool(self.log_s3_secret_access_key):
             raise ValueError(
                 "LOG_S3_ACCESS_KEY_ID and LOG_S3_SECRET_ACCESS_KEY must be set together"
+            )
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", self.celery_task_queue):
+            raise ValueError("CELERY_TASK_QUEUE must match [a-z0-9][a-z0-9_-]{0,63}")
+        if self.investigation_retry_base_seconds > self.investigation_retry_max_seconds:
+            raise ValueError(
+                "INVESTIGATION_RETRY_BASE_SECONDS must not exceed INVESTIGATION_RETRY_MAX_SECONDS"
+            )
+        if self.investigation_task_soft_time_limit_seconds >= (
+            self.investigation_task_time_limit_seconds
+        ):
+            raise ValueError(
+                "INVESTIGATION_TASK_SOFT_TIME_LIMIT_SECONDS must be less than "
+                "INVESTIGATION_TASK_TIME_LIMIT_SECONDS"
+            )
+        if self.investigation_stale_timeout_seconds <= self.investigation_task_time_limit_seconds:
+            raise ValueError(
+                "INVESTIGATION_STALE_TIMEOUT_SECONDS must exceed "
+                "INVESTIGATION_TASK_TIME_LIMIT_SECONDS"
+            )
+        redis_url = self.redis_url_value
+        if redis_url is not None:
+            contains_unsafe = any(
+                ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in redis_url
+            )
+            parsed_redis = urlsplit(redis_url)
+            try:
+                _ = parsed_redis.port
+            except ValueError:
+                contains_unsafe = True
+            if (
+                contains_unsafe
+                or parsed_redis.scheme not in ("redis", "rediss")
+                or not parsed_redis.hostname
+            ):
+                raise ValueError(
+                    "REDIS_URL must be a redis:// or rediss:// URL with a host (value hidden)"
+                )
+        if self.celery_task_always_eager and self.is_production:
+            raise ValueError("CELERY_TASK_ALWAYS_EAGER must be false when ENVIRONMENT=production")
+        if self.is_production and not self.celery_enabled:
+            raise ValueError("ORCHESTRATION_BACKEND must be 'celery' when ENVIRONMENT=production")
+        if self.celery_enabled and not self.celery_task_always_eager and redis_url is None:
+            raise ValueError(
+                "REDIS_URL is required when ORCHESTRATION_BACKEND=celery "
+                "(unless CELERY_TASK_ALWAYS_EAGER is enabled for tests)"
             )
         return self
 

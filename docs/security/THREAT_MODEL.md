@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.7
+- **Version:** 1.8
 - **Date:** 2026-12-23
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 10
-  and the planned Phase 11-17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 11
+  and the planned Phase 12-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,28 +11,30 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 10)
+### Implemented today (through Phase 11)
 
 ```
 Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
-                               │                        └─ log metadata + reports/classifications/comparisons/evidence/hypotheses
+                               │                        └─ durable investigation_jobs, log metadata, reports/classifications/comparisons/evidence/hypotheses
                                ├── /health, /health/ready
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
                                ├── /api/v1/organizations/*, /api/v1/repositories/*
                                ├── /api/v1/repositories/*/runs, /jobs, /log, /log/analysis
-                               ├── /api/v1/repositories/*/runs/*/investigation
+                               ├── /api/v1/repositories/*/runs/*/investigation[/queue|/status]
                                ├── /api/v1/github/*, /api/v1/organizations/*/github/*
                                └── /api/v1/webhooks/github (HMAC-SHA256 verified)
                                         │
-                                        └──HTTPS──> GitHub REST API (App JWT / installation token)
-                                                         └─ job logs ─> redact ─> log storage (local/S3)
-                                                                          └─ deterministic parser ─> signals
-                                                                          └─ deterministic classifier + comparison + evidence/hypotheses ─> report
+                                        ├──HTTPS──> GitHub REST API (App JWT / installation token)
+                                        │                 └─ job logs ─> redact ─> log storage (local/S3)
+                                        │                                  └─ deterministic parser ─> signals
+                                        │                                  └─ deterministic classifier + comparison + evidence/hypotheses ─> report
+                                        └──post-commit enqueue──> Redis 7 broker (loopback, password) <──> Celery worker/beat
+                                                                                                   └── locks/updates PostgreSQL job rows, runs reports & purge/recovery
 GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 ```
 
-- One backend process, modular monolith. GitHub OAuth login with server-side
-  sessions; organisation-scoped RBAC; GitHub App installation linking and
+- Modular monolith plus separately scalable Celery worker/beat processes.
+  GitHub OAuth login with server-side sessions; organisation-scoped RBAC; GitHub App installation linking and
   repository metadata sync; verified webhook ingestion of installation,
   repository, workflow run and workflow job events; pull-based run sync and
   bounded job log retrieval with redaction before storage; deterministic log
@@ -40,7 +42,10 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
   classification persisted in investigation reports/classifications; bounded
   deterministic historical comparison persisted in `historical_comparisons`;
   bounded redacted evidence and deterministic root-cause hypotheses persisted in
-  `evidence_items`/`root_cause_hypotheses`/`hypothesis_evidence`.
+  `evidence_items`/`root_cause_hypotheses`/`hypothesis_evidence`; durable
+  investigation jobs with idempotent enqueue, worker locking, bounded retries,
+  stale recovery and scheduled expired-log purge. Redis is a JSON-only broker
+  with no result backend; PostgreSQL remains the source of truth.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
   (`docker-compose.yml`). Log bodies live in local filesystem storage
   (development) or S3-compatible object storage; PostgreSQL holds metadata,
@@ -54,8 +59,9 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 
 - Optional LLM explanation adapter (evidence-bounded, no tools, must not
   override deterministic analysis).
-- Celery + Redis workers (Phase 11); investigation enqueue on webhook events and
-  scheduled log retention.
+- Redis-backed rate limiting (Phase 15); dedicated worker/beat containers and
+  production Redis TLS (Phase 17).
+- Audit events/actor attribution for investigation transitions (Phase 15).
 - React frontend (Phase 12).
 - Application containers (Phase 17).
 
@@ -247,10 +253,13 @@ Planned / Accepted.
   `historical_comparisons`, `evidence_items`, `root_cause_hypotheses` and
   `hypothesis_evidence` exist, forced reclassification increments the job
   attempt and replaces child rows, and `engine_version` is stored per report;
-  structured logs exist (`backend/app/core/logging.py`). There is still no
+  structured logs exist (`backend/app/core/logging.py`). Phase 11 adds durable
+  job state transitions (`queued`/`running`/`completed`/`failed`, attempts,
+  `failure_count`, safe error codes) and recovery, but there is still no
   append-only `investigation_events` table or actor attribution for who
-  triggered/reclassified an investigation (audit log table exists but is not
-  written by these routes).
+  triggered/queued/reclassified an investigation (audit log table exists but is
+  not written by these routes; `POST .../investigation/queue` does not record
+  the acting user).
 
 ### T08 — Secret leakage via logs or error responses (Information disclosure) — High
 
@@ -362,6 +371,39 @@ Planned / Accepted.
 - **Residual risk:** relies on the stored GitHub OAuth token still being valid;
   revoked tokens fail closed with `403`. Tokens are cleared on logout.
 
+### T23 — Broker message forgery / task injection (Tampering / Elevation) — Medium
+
+- **Component:** Redis broker and Celery task inputs
+  (`app/orchestration/`, `app/services/investigation_jobs.py`).
+- **Scenario:** anyone who can reach or authenticate to Redis, or who crafts a
+  Celery message, injects a task with an arbitrary run id/force flag to rerun
+  investigations, overwrite reports, or trigger expensive work.
+- **Mitigation (implemented):**
+  1. Redis is bound to `127.0.0.1` in Compose, password-protected
+     (`REDIS_PASSWORD`), AOF-persisted and never exposed publicly; production
+     must use a private network/TLS (`rediss://`, Phase 17).
+  2. Celery accepts JSON content only (`task_serializer`/`accept_content`),
+     uses no result backend and tasks carry only a run UUID, force flag and
+     task id — no callables, paths, URLs or log contents.
+  3. Workers require a pre-existing durable job row in a queued/running state;
+     missing or final-state jobs return `not_queued` without creating state.
+     Row locks skip concurrent running attempts, and broker redelivery of a
+     completed job does not rerun it even with `force=True`; only a manual
+     forced synchronous request (`task_id=None`) can rerun a completed job.
+  4. Task errors persist only generic codes/messages; broker/exception text is
+     never stored or returned.
+- **Verification tests:** `tests/integration/test_orchestration_jobs.py`
+  (`test_task_without_queued_job_is_ignored_without_creating_state`,
+  `test_execute_job_completes_and_duplicate_deliveries_are_idempotent`,
+  `test_failed_attempts_retry_then_mark_failed_without_leaking_exception_text`),
+  `tests/unit/test_orchestration.py` (JSON-only config, eager broker behavior),
+  `tests/integration/test_orchestration_api.py` (RBAC/tenant scoping, generic
+  `queue_unavailable`).
+- **Residual risk:** Redis is a trusted internal dependency; compromise of the
+  Redis password or host access remains high impact until network isolation/
+  TLS and least-privilege deployment are implemented in Phase 17. There is no
+  per-tenant task quota yet.
+
 ### T12 — Excessive information in health/docs (Information disclosure) — Low
 
 - **Component:** `/health`, `/health/ready`, `/docs`, `/openapi.json`.
@@ -387,7 +429,7 @@ Planned / Accepted.
   artifacts with a recorded reason.
 - **Verification test:** fixture above the limit → rejected, task marked failed
   with reason, no OOM.
-- **Status:** **Partial — Phase 6 (ingestion bounds); Phase 11 worker limits.**
+- **Status:** **Implemented bounds — Phase 6/7/8/9/10/11.**
   Implemented: `LOG_MAX_BYTES` (default 20 MB) enforced while streaming the
   GitHub download; a truncated/oversized artifact is rejected with
   `413 log_too_large` and never stored; `LOG_MAX_LINES` truncates and marks
@@ -412,8 +454,16 @@ Planned / Accepted.
   `tests/integration/test_comparisons_api.py`). Phase 10 evidence/hypotheses
   caps output at 25 items per classification, 20 failed steps, 100 evidence
   items and 5 hypotheses, with 500-char control-stripped messages and no raw
-  log scanning in the builder (`tests/unit/test_hypotheses.py`). Per-task time
-  limits and queue bounds arrive with Celery in Phase 11.
+  log scanning in the builder (`tests/unit/test_hypotheses.py`). Phase 11 adds
+  Celery soft/hard time limits (`INVESTIGATION_TASK_SOFT_TIME_LIMIT_SECONDS=120`,
+  `INVESTIGATION_TASK_TIME_LIMIT_SECONDS=180`), bounded attempts/backoff
+  (`INVESTIGATION_MAX_ATTEMPTS=3`, capped exponential retry), stale-worker
+  recovery (`STALE_TIMEOUT_SECONDS=900`), batched/capped expired-log purge
+  (`LOG_PURGE_BATCH_SIZE=100`, `LOG_PURGE_MAX_BATCHES=10`) and broker
+  `worker_prefetch_multiplier=1` (`tests/unit/test_orchestration.py`,
+  `tests/integration/test_orchestration_jobs.py`). Live Redis smoke test
+  verified publish/consume/execute. Redis memory/connections still lack
+  per-tenant quotas and rate limiting (Phase 15).
 
 ### T14 — Archive bomb / zip slip (Denial of service / path traversal) — High
 
@@ -439,14 +489,21 @@ Planned / Accepted.
 - **Scenario:** repeated calls to auth callbacks, webhook endpoint, or future
   sync endpoints exhaust CPU/DB connections.
 - **Impact:** outage for legitimate users.
-- **Mitigation:** rate limiting (Redis-backed in Phase 9), request body size
-  cap, pagination caps, webhook processing handed to the queue immediately.
+- **Mitigation:** rate limiting (Redis-backed, Phase 15), request body size
+  cap, pagination caps, webhook processing handing investigation execution to
+  the queue after commit.
 - **Verification test:** N requests over the limit → `429`; oversized body →
   `413`.
 - **Status:** **Partial.** Request body size limit (default 1 MB, chunked
   bodies counted) returns `413` with tests; webhook body cap
   (`WEBHOOK_MAX_BODY_BYTES`) and signature rejection bound unauthenticated
-  webhook work. Rate limiting is **Planned** (Phase 11/15).
+  webhook work. In Celery mode, webhook investigation work is persisted and
+  published after commit, and queue/status endpoints are authenticated with
+  RBAC and bounded database queries
+  (`tests/integration/test_orchestration_api.py`,
+  `tests/integration/test_webhooks.py`). Rate limiting on auth/webhooks/API
+  remains **Planned** (Phase 15); API/webhook ingestion itself still executes
+  bounded synchronous DB handling.
 
 ### T16 — SQL injection (Elevation of privilege) — Medium
 
@@ -475,7 +532,7 @@ Planned / Accepted.
 
 ### T18 — Over-privileged containers (Elevation of privilege) — Medium
 
-- **Component:** Docker images (Phase 11).
+- **Component:** Docker images (Phase 17).
 - **Scenario:** app runs as root, has extra capabilities, or mounts the Docker
   socket; a parser RCE becomes host compromise.
 - **Impact:** host takeover.
@@ -483,8 +540,9 @@ Planned / Accepted.
   with explicit tmpfs; `cap_drop: ALL`; no `privileged`; no Docker socket;
   internal network; Trivy scan.
 - **Verification test:** `docker inspect` assertions in CI; Trivy report.
-- **Status:** **Planned — Phase 11.** Current compose file has only PostgreSQL,
-  bound to loopback, with a named volume and a required password.
+- **Status:** **Planned — Phase 17.** Compose currently runs PostgreSQL 16 and
+  Redis 7 (both bound to loopback with required passwords and named volumes);
+  the API/worker/beat images do not exist yet.
 
 ### T19 — Prompt injection through logs or repository content (Elevation of privilege) — High
 
@@ -560,18 +618,21 @@ Planned / Accepted.
 | Limitation | Impact | Revisit |
 |---|---|---|
 | CSRF token for browser mutations | `SameSite=Lax` only; cross-site POSTs blocked by modern browsers | Phase 12 |
-| No rate limiting on API/auth/GitHub/webhook endpoints | Do not expose publicly until implemented; webhook requires a valid HMAC signature and is body-capped | Phase 11/15 |
+| No rate limiting on API/auth/GitHub/webhook endpoints | Do not expose publicly until implemented; webhook requires a valid HMAC signature and is body-capped; queue/status endpoints require auth/RBAC | Phase 15 |
 | Webhook payloads stored verbatim (bounded by `WEBHOOK_MAX_BODY_BYTES`) | Payloads of ignored events are retained in `webhook_deliveries` until retention jobs exist | Phase 6/11 |
-| Webhook ingestion is synchronous in the request | Large bursts can hold DB connections until Celery workers are introduced | Phase 11 |
-| Workflow metadata is ingested for every installation repository | Storage grows for unmonitored repos; investigation trigger will filter by `monitoring_enabled` | Phase 11 |
-| Installation tokens cached per process | Multi-worker deployments mint one token per worker; unlink removes local rows but GitHub token expires on its TTL | Phase 11/17 |
+| Webhook metadata ingestion is synchronous in the request | Investigations are handed off to Celery after commit in celery mode, but bursts still hold DB connections briefly | Phase 15 |
+| Workflow metadata is ingested for every installation repository | Storage grows for unmonitored repos; investigation auto-enqueue filters by `monitoring_enabled` | Continuous, documented |
+| Installation tokens cached per process | API and worker processes each mint one token; unlink removes local rows but GitHub token expires on its TTL | Phase 17 |
 | Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
 | No TLS to PostgreSQL locally | Loopback only | Phase 17 |
 | Secret detection is pattern-based | Misses bespoke/encoded secrets; documented in T10 | Revisit with ruleset version bumps |
-| No audit trail for investigations | Investigation rows exist (reports/classifications/comparisons/evidence/hypotheses) but no actor events/audit log writes; forced reclassification is not attributable | Phase 11/15 |
+| No audit trail for investigations | Durable job rows/reports exist but no actor events/audit log writes; forced reclassification and queued runs are not attributable | Phase 15 |
 | Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped redacted excerpts inherit log sensitivity; retention follows report/run lifecycle | Phase 12/15 |
 | Optional LLM explanation adapter not built | Deterministic engine fully covers diagnosis/evidence/hypotheses; no LLM dependency or credential handling exists | Opt-in future |
-| Historical comparison reads baseline logs synchronously | Bounded (3 baselines x 50 jobs x 20 logs) but holds a DB connection during the request | Phase 11 |
+| Inline mode executes investigations synchronously | Development/manual fallback only; production requires Celery + Redis | Continuous, documented |
+| Local Redis has no TLS and uses a shared password | Loopback-bound dev broker only; production needs private network/TLS/ACLs | Phase 17 |
+| No per-tenant task quotas or rate limiting | Authenticated queue endpoint + webhook HMAC limit abuse, but a tenant can still enqueue heavy work | Phase 15 |
+| No investigation audit events/actor attribution | Durable job rows and reports exist; who queued/reclassified is not recorded | Phase 15 |
 | `pytest` Starlette/httpx deprecation warning | Test tooling only, no runtime impact | Upstream `httpx2` support |
 
 ## 8. Risk register (summary)
@@ -583,11 +644,12 @@ Planned / Accepted.
 | T02 | Login CSRF | High | **Implemented** | 3 |
 | T03 | Session theft | High | **Implemented** | 3 |
 | T22 | Installation hijacking | High | **Implemented** | 4 |
+| T23 | Broker message forgery / task injection | Medium | **Implemented** (loopback/password Redis, JSON-only, durable-job guard, idempotency) | 11 |
 | T21 | CSRF on cookie mutations | Medium | Partial (SameSite=Lax) | 12 |
 | T08 | Secret leakage via logs/errors | High | **Implemented** | 1 |
 | T10 | Secrets in CI logs | High | **Implemented** (pattern-based) | 6/10 |
 | T11 | Token exposed to browser | High | **Implemented** | 4 |
-| T13 | Unbounded log processing | High | Partial (ingestion + parser + comparison + evidence bounds) | 6/10/11 |
+| T13 | Unbounded log processing | High | **Implemented** bounds (ingestion/parser/comparison/evidence/worker limits/retry/purge) | 6/7/8/9/10/11 |
 | T14 | Archive bomb / zip slip | High | Mitigated by design (no archives) | 6 |
 | T17 | Supply-chain compromise | High | Partial | 2/10 |
 | T19 | Prompt injection | High | Partial (deterministic parser/classifier/comparison/hypotheses; no LLM yet) | 10 |
@@ -595,9 +657,9 @@ Planned / Accepted.
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
 | T06 | Log/terminal injection | Medium | Partial (backend strip + bounded evidence; frontend pending) | 6/8/10/12 |
 | T07 | Missing audit trail | Medium | Partial | 3/7/10 |
-| T15 | Unauthenticated DoS | Medium | Partial (body cap, webhook HMAC) | 11/15 |
+| T15 | Unauthenticated DoS | Medium | Partial (body cap, webhook HMAC, post-commit queue handoff; rate limiting pending) | 15 |
 | T16 | SQL injection | Medium | Implemented by construction | - |
-| T18 | Container privilege | Medium | Planned | 11 |
+| T18 | Container privilege | Medium | Planned | 17 |
 | T20 | Malicious agent skill | Medium | Partial | now |
 | T12 | Health/docs disclosure | Low | Implemented / partial | 10 |
 
@@ -609,5 +671,6 @@ Re-run this threat model when:
 - the webhook receiver is added (Phase 5),
 - log storage/parsing is added (Phase 6),
 - an LLM adapter is added (Phase 10),
+- the broker/worker topology or queue tasks change (Phase 11),
 - the first container image is built (Phase 17),
 - any new external integration or data store is introduced.

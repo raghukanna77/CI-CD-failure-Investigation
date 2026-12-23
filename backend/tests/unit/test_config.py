@@ -63,6 +63,8 @@ def test_production_requires_secret_key() -> None:
         environment="production",
         database_url=VALID_URL,
         secret_key="x" * 32,
+        orchestration_backend="celery",
+        redis_url="redis://localhost:6379/0",
     )
     assert settings.session_cookie_secure_resolved is True
 
@@ -108,6 +110,8 @@ def test_production_github_app_requires_webhook_secret() -> None:
             secret_key="x" * 32,
             github_app_id=123,
             github_app_private_key=key,
+            orchestration_backend="celery",
+            redis_url="redis://localhost:6379/0",
         )
 
     settings = Settings(
@@ -118,5 +122,138 @@ def test_production_github_app_requires_webhook_secret() -> None:
         github_app_id=123,
         github_app_private_key=key,
         github_webhook_secret="webhook-secret",
+        orchestration_backend="celery",
+        redis_url="redis://localhost:6379/0",
     )
     assert settings.webhook_configured is True
+
+
+# --- orchestration settings -------------------------------------------------
+
+
+def test_redis_url_is_hidden_and_accepts_redis_schemes() -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url=VALID_URL,
+        orchestration_backend="celery",
+        redis_url=" rediss://:redis-local-secret@redis.internal:6380/1 ",
+    )
+
+    assert settings.redis_url_value == "rediss://:redis-local-secret@redis.internal:6380/1"
+    assert "redis-local-secret" not in repr(settings)
+    assert "redis-local-secret" not in str(settings)
+    assert settings.celery_enabled is True
+
+
+def test_invalid_redis_url_is_rejected_without_echoing_value() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        Settings(
+            _env_file=None,
+            database_url=VALID_URL,
+            orchestration_backend="celery",
+            redis_url="http://user:redis-local-secret@localhost:6379/0",
+        )
+
+    assert "redis-local-secret" not in str(excinfo.value)
+    assert "REDIS_URL" in str(excinfo.value)
+
+
+def test_redis_url_rejects_whitespace_and_invalid_port() -> None:
+    for value in (
+        "redis://localhost:6379/0 extra",
+        "redis://localhost:not-a-port/0",
+        "redis:///0",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(
+                _env_file=None,
+                database_url=VALID_URL,
+                orchestration_backend="celery",
+                redis_url=value,
+            )
+
+
+def test_celery_backend_requires_redis_url_unless_eager() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            database_url=VALID_URL,
+            orchestration_backend="celery",
+            redis_url=None,
+        )
+
+    eager = Settings(
+        _env_file=None,
+        database_url=VALID_URL,
+        orchestration_backend="celery",
+        redis_url=None,
+        celery_task_always_eager=True,
+    )
+    assert eager.celery_enabled is True
+    assert eager.redis_url_value is None
+
+
+def test_eager_celery_is_rejected_in_production() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            database_url=VALID_URL,
+            secret_key="x" * 32,
+            orchestration_backend="celery",
+            redis_url="redis://localhost:6379/0",
+            celery_task_always_eager=True,
+        )
+
+
+def test_production_requires_celery_and_redis() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            database_url=VALID_URL,
+            secret_key="x" * 32,
+            orchestration_backend="inline",
+            redis_url=None,
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            database_url=VALID_URL,
+            secret_key="x" * 32,
+            orchestration_backend="celery",
+            redis_url=None,
+        )
+
+
+@pytest.mark.parametrize(
+    "queue", ["", "Upper", "has space", "slash/queue", "a" * 65, "-leading", "queue.name"]
+)
+def test_celery_queue_name_is_validated(queue: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, database_url=VALID_URL, celery_task_queue=queue)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"investigation_max_attempts": 0},
+        {"investigation_max_attempts": 11},
+        {"investigation_retry_base_seconds": 10, "investigation_retry_max_seconds": 9},
+        {
+            "investigation_task_soft_time_limit_seconds": 120,
+            "investigation_task_time_limit_seconds": 120,
+        },
+        {
+            "investigation_task_time_limit_seconds": 180,
+            "investigation_stale_timeout_seconds": 180,
+        },
+        {"investigation_recovery_interval_seconds": 10},
+        {"log_purge_batch_size": 0},
+        {"log_purge_max_batches": 0},
+    ],
+)
+def test_orchestration_numeric_bounds_and_cross_field_checks(overrides: dict) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, database_url=VALID_URL, **overrides)

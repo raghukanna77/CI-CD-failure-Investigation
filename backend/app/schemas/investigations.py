@@ -18,6 +18,7 @@ from app.models.enums import (
     EvidenceType,
     FailureCategory,
     HypothesisRelationship,
+    InvestigationStatus,
 )
 
 
@@ -93,3 +94,19 @@ class InvestigationReportOut(BaseModel):
     comparisons: list[HistoricalComparisonOut]
     evidence: list[EvidenceItemOut]
     hypotheses: list[RootCauseHypothesisOut]
+
+
+class InvestigationJobOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    workflow_run_id: uuid.UUID
+    status: InvestigationStatus
+    attempt: int
+    max_attempts: int
+    failure_count: int
+    queued_at: datetime | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    error_code: str | None
+    error_message: str | None

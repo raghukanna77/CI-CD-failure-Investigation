@@ -6,18 +6,23 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from pydantic import SecretStr
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.deps import get_task_dispatcher
 from app.core.config import Settings
 from app.core.dependencies import get_db
 from app.main import create_app
 from app.models import (
     GithubInstallation,
+    InvestigationJob,
+    InvestigationStatus,
     Repository,
     WebhookDelivery,
     WebhookStatus,
@@ -32,6 +37,7 @@ from tests.factories import (
     make_repository,
     make_user,
 )
+from tests.fakes import FakeTaskDispatcher
 
 SECRET = "test-webhook-secret"
 
@@ -862,3 +868,227 @@ def test_malformed_workflow_job_payload_is_recorded_as_failed(
         delivery = db.scalar(select(WebhookDelivery))
         assert delivery is not None
         assert delivery.status is WebhookStatus.FAILED
+
+
+def _celery_app(
+    api_settings: Settings,
+    db_factory: sessionmaker[Session],
+    dispatcher: FakeTaskDispatcher,
+):
+    settings = api_settings.model_copy(
+        update={
+            "orchestration_backend": "celery",
+            "redis_url": SecretStr("redis://localhost:6379/0"),
+            "celery_task_always_eager": False,
+        }
+    )
+    app = create_app(settings)
+
+    def override_get_db():
+        session = db_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_task_dispatcher] = lambda: dispatcher
+    return app
+
+
+def test_failed_run_webhook_enqueues_investigation_once_for_monitored_repo(
+    api_settings: Settings,
+    db_factory: sessionmaker[Session],
+    world: WebhookWorld,
+) -> None:
+    with db_factory() as db:
+        repository = db.get(Repository, world.repo_pk)
+        assert repository is not None
+        repository.monitoring_enabled = True
+        db.commit()
+
+    dispatcher = FakeTaskDispatcher()
+    with TestClient(_celery_app(api_settings, db_factory, dispatcher)) as client:
+        first = _post(
+            client,
+            "workflow_run",
+            "auto-run-1",
+            _workflow_run_payload(world, run_id=555, conclusion="failure"),
+        )
+        assert first.status_code == 202
+        assert first.json() == {"status": "processed"}
+
+        with db_factory() as db:
+            run = db.scalar(
+                select(WorkflowRun).where(
+                    WorkflowRun.repository_id == world.repo_pk,
+                    WorkflowRun.github_run_id == 555,
+                )
+            )
+            assert run is not None
+            job = db.scalar(
+                select(InvestigationJob).where(InvestigationJob.workflow_run_id == run.id)
+            )
+            assert job is not None
+            assert job.status is InvestigationStatus.QUEUED
+            assert job.attempt == 0
+            assert job.failure_count == 0
+            assert job.error_code is None
+            assert len(dispatcher.tasks) == 1
+            assert dispatcher.tasks[0].run_id == run.id
+            assert dispatcher.tasks[0].force is False
+            assert job.task_id == dispatcher.tasks[0].task_id
+
+        # A broker redelivery of the same event with a new delivery id must not
+        # create a second job or publish a second task.
+        duplicate = _post(
+            client,
+            "workflow_run",
+            "auto-run-2",
+            _workflow_run_payload(world, run_id=555, conclusion="failure"),
+        )
+        assert duplicate.status_code == 202
+        assert duplicate.json() == {"status": "processed"}
+        assert len(dispatcher.tasks) == 1
+        with db_factory() as db:
+            assert db.scalar(select(func.count()).select_from(InvestigationJob)) == 1
+
+
+def test_webhook_auto_enqueue_respects_monitoring_suspension_and_conclusion(
+    api_settings: Settings,
+    db_factory: sessionmaker[Session],
+    world: WebhookWorld,
+) -> None:
+    dispatcher = FakeTaskDispatcher()
+    with TestClient(_celery_app(api_settings, db_factory, dispatcher)) as client:
+        # Monitoring disabled by default.
+        assert (
+            _post(
+                client,
+                "workflow_run",
+                "skip-1",
+                _workflow_run_payload(world, run_id=701, conclusion="failure"),
+            ).status_code
+            == 202
+        )
+        assert dispatcher.tasks == []
+
+        with db_factory() as db:
+            repository = db.get(Repository, world.repo_pk)
+            installation = db.get(GithubInstallation, world.installation_pk)
+            assert repository is not None and installation is not None
+            repository.monitoring_enabled = True
+            installation.suspended_at = datetime.now(UTC)
+            db.commit()
+
+        assert (
+            _post(
+                client,
+                "workflow_run",
+                "skip-2",
+                _workflow_run_payload(world, run_id=702, conclusion="failure"),
+            ).status_code
+            == 202
+        )
+        assert dispatcher.tasks == []
+
+        with db_factory() as db:
+            installation = db.get(GithubInstallation, world.installation_pk)
+            assert installation is not None
+            installation.suspended_at = None
+            db.commit()
+
+        assert (
+            _post(
+                client,
+                "workflow_run",
+                "skip-3",
+                _workflow_run_payload(world, run_id=703, conclusion="success"),
+            ).status_code
+            == 202
+        )
+        assert (
+            _post(
+                client,
+                "workflow_run",
+                "skip-4",
+                _workflow_run_payload(world, run_id=704, status="in_progress", conclusion=None),
+            ).status_code
+            == 202
+        )
+        assert dispatcher.tasks == []
+        with db_factory() as db:
+            assert db.scalar(select(func.count()).select_from(InvestigationJob)) == 0
+
+        accepted = _post(
+            client,
+            "workflow_run",
+            "skip-5",
+            _workflow_run_payload(world, run_id=705, conclusion="timed_out"),
+        )
+        assert accepted.status_code == 202
+        assert accepted.json() == {"status": "processed"}
+        assert len(dispatcher.tasks) == 1
+        with db_factory() as db:
+            run = db.scalar(
+                select(WorkflowRun).where(
+                    WorkflowRun.repository_id == world.repo_pk,
+                    WorkflowRun.github_run_id == 705,
+                )
+            )
+            assert run is not None
+            job = db.scalar(
+                select(InvestigationJob).where(InvestigationJob.workflow_run_id == run.id)
+            )
+            assert job is not None
+            assert job.status is InvestigationStatus.QUEUED
+            assert job.task_id == dispatcher.tasks[0].task_id
+
+
+def test_webhook_broker_failure_keeps_delivery_processed_and_job_queued(
+    api_settings: Settings,
+    db_factory: sessionmaker[Session],
+    world: WebhookWorld,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with db_factory() as db:
+        repository = db.get(Repository, world.repo_pk)
+        assert repository is not None
+        repository.monitoring_enabled = True
+        db.commit()
+
+    dispatcher = FakeTaskDispatcher(failures=1)
+    with (
+        caplog.at_level(logging.DEBUG),
+        TestClient(_celery_app(api_settings, db_factory, dispatcher)) as client,
+    ):
+        response = _post(
+            client,
+            "workflow_run",
+            "auto-broker-fail",
+            _workflow_run_payload(world, run_id=706, conclusion="startup_failure"),
+        )
+
+    assert response.status_code == 202
+    assert response.json() == {"status": "processed"}
+    assert "secret-broker-detail" not in response.text
+    assert "secret-broker-detail" not in caplog.text
+    assert dispatcher.tasks == []
+    with db_factory() as db:
+        run = db.scalar(
+            select(WorkflowRun).where(
+                WorkflowRun.repository_id == world.repo_pk,
+                WorkflowRun.github_run_id == 706,
+            )
+        )
+        assert run is not None
+        job = db.scalar(select(InvestigationJob).where(InvestigationJob.workflow_run_id == run.id))
+        assert job is not None
+        assert job.status is InvestigationStatus.QUEUED
+        assert job.task_id is None
+        assert job.error_code == "queue_unavailable"
+        delivery = db.scalar(
+            select(WebhookDelivery).where(WebhookDelivery.delivery_id == "auto-broker-fail")
+        )
+        assert delivery is not None
+        assert delivery.status is WebhookStatus.PROCESSED

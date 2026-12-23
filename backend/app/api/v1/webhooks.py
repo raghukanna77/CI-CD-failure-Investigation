@@ -21,7 +21,7 @@ from typing import Any, NoReturn
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from app.api.deps import DbSession, SettingsDep
+from app.api.deps import DbSession, SettingsDep, TaskDispatcherDep
 from app.core.exceptions import (
     BadRequestError,
     InvalidSignatureError,
@@ -31,6 +31,10 @@ from app.core.exceptions import (
 )
 from app.models.enums import WebhookStatus
 from app.security.webhooks import verify_signature
+from app.services.investigation_jobs import (
+    mark_dispatch_failed,
+    publish_investigation_tasks,
+)
 from app.services.webhooks import process_webhook_delivery
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
@@ -56,7 +60,12 @@ def _reject_json_constant(value: str) -> NoReturn:
         }
     },
 )
-async def github_webhook(request: Request, db: DbSession, settings: SettingsDep) -> JSONResponse:
+async def github_webhook(
+    request: Request,
+    db: DbSession,
+    settings: SettingsDep,
+    dispatcher: TaskDispatcherDep,
+) -> JSONResponse:
     secret = settings.github_webhook_secret
     if secret is None or not secret.get_secret_value():
         raise WebhookNotConfiguredError()
@@ -96,8 +105,19 @@ async def github_webhook(request: Request, db: DbSession, settings: SettingsDep)
         raise BadRequestError("Webhook payload must be a JSON object.")
 
     outcome = process_webhook_delivery(
-        db, event_type=event_type, delivery_id=delivery_id, payload=payload
+        db,
+        event_type=event_type,
+        delivery_id=delivery_id,
+        payload=payload,
+        settings=settings,
     )
+    if outcome.pending_tasks:
+        if dispatcher is None:
+            for task in outcome.pending_tasks:
+                if mark_dispatch_failed(db, run_id=task.run_id, task_id=task.task_id):
+                    db.commit()
+        else:
+            publish_investigation_tasks(db, dispatcher, outcome.pending_tasks)
     delivery = outcome.delivery
     if delivery is None:
         return JSONResponse(status_code=200, content={"status": "duplicate"})

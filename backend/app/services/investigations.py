@@ -5,8 +5,8 @@ Phase 8 persists the classification stage of an investigation: one
 and ranked ``failure_classifications``. Phase 9 adds bounded deterministic
 ``historical_comparisons`` against earlier completed runs of the same workflow.
 Phase 10 persists bounded ``evidence_items`` and deterministic
-``root_cause_hypotheses`` linked through ``hypothesis_evidence``. Phase 11 moves
-execution into Celery workers.
+``root_cause_hypotheses`` linked through ``hypothesis_evidence``. Phase 11 adds
+the Celery worker/queue lifecycle in ``app.services.investigation_jobs``.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from app.models.investigation import (
     RootCauseHypothesis,
 )
 from app.models.workflow import WorkflowRun
-from app.repositories.investigations import get_job_for_run, get_report_for_run
+from app.repositories.investigations import get_report_for_run
 from app.repositories.workflows import list_jobs_for_run_with_details
 from app.services.comparisons import build_historical_comparisons
 from app.services.workflow_logs import parse_stored_log
@@ -122,31 +122,23 @@ def _collect_observations(
     )
 
 
-def classify_run(
+def persist_report(
     db: Session,
     *,
     storage: LogStorage,
     settings: Settings,
     run: WorkflowRun,
-    force: bool = False,
-    now: datetime | None = None,
+    job: InvestigationJob,
+    now: datetime,
 ) -> InvestigationReport:
-    """Classify a workflow run and persist the report/classifications.
+    """Build and persist the deterministic report for ``run``.
 
-    Idempotent: an existing report produced by the current engine version is
-    returned unless ``force`` is set. Forced reclassification increments the
-    job attempt and replaces the report's classifications.
+    The caller owns the job state transition (running/completed) and the
+    transaction boundary. Existing child rows are replaced atomically so a
+    forced reclassification never leaves stale evidence, hypotheses or
+    comparisons behind.
     """
-    existing_report = get_report_for_run(db, run.id)
-    if (
-        existing_report is not None
-        and not force
-        and existing_report.engine_version == ENGINE_VERSION
-    ):
-        return existing_report
-
-    current = now or _utcnow()
-    bundle = _collect_observations(db, storage=storage, settings=settings, run=run, now=current)
+    bundle = _collect_observations(db, storage=storage, settings=settings, run=run, now=now)
     observations = bundle.observations
     extra_limitations = bundle.limitations
     result: ClassificationResult = classify_failure(observations, run_conclusion=run.conclusion)
@@ -156,7 +148,7 @@ def classify_run(
         settings=settings,
         run=run,
         target_observations=observations,
-        now=current,
+        now=now,
     )
     narrative = build_investigation_narrative(
         result,
@@ -174,25 +166,6 @@ def classify_run(
         summary = f"{summary} Historical comparison: {baseline_count} earlier run(s) compared."
     else:
         summary = f"{summary} No earlier baseline run was available for comparison."
-
-    job = get_job_for_run(db, run.id)
-    if job is None:
-        job = InvestigationJob(
-            workflow_run_id=run.id,
-            status=InvestigationStatus.RUNNING,
-            attempt=1,
-            started_at=current,
-        )
-        db.add(job)
-        db.flush()
-    else:
-        job.status = InvestigationStatus.RUNNING
-        job.attempt = (job.attempt or 0) + 1
-        job.started_at = current
-        job.completed_at = None
-        job.error_code = None
-        job.error_message = None
-        db.flush()
 
     report = db.scalar(
         select(InvestigationReport).where(InvestigationReport.workflow_run_id == run.id)
@@ -243,7 +216,7 @@ def classify_run(
     report.primary_category = result.primary_category
     report.overall_confidence = _decimal(result.overall_confidence)
     report.engine_version = ENGINE_VERSION
-    report.generated_at = current
+    report.generated_at = now
 
     for index, classification in enumerate(result.classifications):
         db.add(
@@ -326,14 +299,78 @@ def classify_run(
                     link_type=relationship,
                 )
             )
-
-    job.status = InvestigationStatus.COMPLETED
-    job.completed_at = current
-    job.error_code = None
-    job.error_message = None
     db.flush()
 
     refreshed = get_report_for_run(db, run.id)
     if refreshed is None:  # pragma: no cover - defensive
         raise RuntimeError("Investigation report disappeared after flush")
     return refreshed
+
+
+def classify_run(
+    db: Session,
+    *,
+    storage: LogStorage,
+    settings: Settings,
+    run: WorkflowRun,
+    force: bool = False,
+    now: datetime | None = None,
+) -> InvestigationReport:
+    """Classify a workflow run synchronously and persist the report.
+
+    Idempotent: an existing report produced by the current engine version is
+    returned unless ``force`` is set. This is the bounded inline/manual path;
+    background webhook work uses the Celery task path in
+    ``app.services.investigation_jobs``.
+    """
+    existing_report = get_report_for_run(db, run.id)
+    if (
+        existing_report is not None
+        and not force
+        and existing_report.engine_version == ENGINE_VERSION
+    ):
+        return existing_report
+
+    current = now or _utcnow()
+    job = db.scalar(
+        select(InvestigationJob).where(InvestigationJob.workflow_run_id == run.id).with_for_update()
+    )
+    if job is None:
+        job = InvestigationJob(
+            workflow_run_id=run.id,
+            status=InvestigationStatus.RUNNING,
+            attempt=1,
+            max_attempts=settings.investigation_max_attempts,
+            failure_count=0,
+            started_at=current,
+        )
+        db.add(job)
+        db.flush()
+    else:
+        job.status = InvestigationStatus.RUNNING
+        job.attempt = (job.attempt or 0) + 1
+        job.started_at = current
+        job.completed_at = None
+        job.error_code = None
+        job.error_message = None
+        if not job.max_attempts:
+            job.max_attempts = settings.investigation_max_attempts
+        db.flush()
+
+    report = persist_report(
+        db,
+        storage=storage,
+        settings=settings,
+        run=run,
+        job=job,
+        now=current,
+    )
+
+    job.status = InvestigationStatus.COMPLETED
+    job.completed_at = current
+    job.error_code = None
+    job.error_message = None
+    job.failure_count = 0
+    job.task_id = None
+    db.flush()
+    return report

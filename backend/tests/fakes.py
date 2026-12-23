@@ -16,6 +16,7 @@ from app.integrations.github_app import (
     RepositoryInfo,
 )
 from app.integrations.github_oauth import GitHubUserProfile
+from app.orchestration.dispatcher import InvestigationTask
 
 DEFAULT_PROFILE = GitHubUserProfile(
     id=4242,
@@ -163,3 +164,17 @@ class FakeGitHubAppClient:
         truncated = len(entry) > max_bytes
         content = entry[:max_bytes]
         return LogDownload(content=content, truncated=truncated, content_length=len(entry))
+
+
+class FakeTaskDispatcher:
+    """In-memory Celery dispatcher double with optional publish failures."""
+
+    def __init__(self, failures: int = 0) -> None:
+        self.tasks: list[InvestigationTask] = []
+        self.failures_remaining = failures
+
+    def enqueue_investigation(self, task: InvestigationTask) -> None:
+        if self.failures_remaining > 0:
+            self.failures_remaining -= 1
+            raise RuntimeError("fake broker unavailable: secret-broker-detail")
+        self.tasks.append(task)

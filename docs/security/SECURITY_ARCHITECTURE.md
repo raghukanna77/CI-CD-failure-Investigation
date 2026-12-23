@@ -1,11 +1,11 @@
 # Security architecture
 
-- **Version:** 1.6
+- **Version:** 1.7
 - **Date:** 2026-12-23
-- **Scope:** controls implemented in the backend through Phase 10
+- **Scope:** controls implemented in the backend through Phase 11
   (workflow/log retrieval, redaction, storage, deterministic parsing, failure
-  classification, historical comparison, evidence and hypotheses). Planned
-  controls are labelled **Planned**.
+  classification, historical comparison, evidence/hypotheses and Celery/Redis
+  investigation orchestration). Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -488,7 +488,72 @@ drafts and ranked hypotheses. No LLM is used.
   Any future adapter must be opt-in, receive only persisted redacted evidence,
   have no tools, and must never override deterministic outputs.
 
-Investigation execution is synchronous until Celery workers arrive in Phase 11.
+Investigation execution is synchronous in `inline` mode and offloaded to Celery workers in `celery` mode (see 2.8).
+
+## 2.8 Investigation orchestration (implemented — Phase 11)
+
+Celery 5.7 + Redis 6 are used for **queueing only**; PostgreSQL
+`investigation_jobs` is the source of truth for job state and results
+(`result_backend=None`, `task_ignore_result=True`).
+
+- **Settings and validation:** `ORCHESTRATION_BACKEND=inline|celery`,
+  `REDIS_URL` (`SecretStr`; `redis://`/`rediss://`, non-empty host, valid port,
+  no whitespace/control characters; hidden in repr/errors),
+  `CELERY_TASK_QUEUE` (regex `[a-z0-9][a-z0-9_-]{0,63}`),
+  `CELERY_TASK_ALWAYS_EAGER`, retry/timeout/recovery/purge bounds. Eager mode
+  is rejected in production; production requires Celery plus `REDIS_URL`;
+  Celery requires `REDIS_URL` unless eager. Cross-field checks enforce retry
+  base <= max, soft < hard and stale > hard.
+- **Broker hardening:** Redis 7 container bound to `127.0.0.1:6379`,
+  password-protected (`--requirepass` via `REDIS_PASSWORD`), AOF persisted,
+  healthchecked and on a named volume. Celery uses JSON-only
+  serializer/content, UTC, `task_acks_late`, `task_reject_on_worker_lost` and
+  `worker_prefetch_multiplier=1`. No pickle, no result backend, no arbitrary
+  command execution in task payloads.
+- **Task inputs:** Celery tasks accept only a run UUID, a `force` boolean and a
+  task id. A worker task never creates durable job state: it returns
+  `not_queued` (and logs nothing sensitive) when no job row exists or the job
+  is already in a final state. A stray or forged broker message cannot trigger
+  a report or overwrite a completed/failed job.
+- **Durable state machine:** API/webhooks insert a `QUEUED` row with a fresh
+  task id and commit before publishing. Duplicate enqueue/webhook deliveries
+  are idempotent. Forcing while a fresh `RUNNING` job exists returns `409`.
+  Workers lock the job row (`FOR UPDATE`), skip concurrent attempts and
+  final-state jobs, and only a manual forced synchronous request (`task_id=None`)
+  can rerun a completed job; broker redelivery of a completed job never
+  re-runs it even with `force`.
+- **Failures/retries:** failed attempts increment `failure_count` and return to
+  `QUEUED` with bounded exponential Celery retries (`retry_delay_seconds`,
+  capped) until `max_attempts`, then `FAILED` with the generic
+  `investigation_failed` code/message. Exception text, stack traces and broker
+  details are never persisted or returned. Stale `RUNNING` jobs are counted as
+  failed attempts and requeued or marked `FAILED` (`stale_timeout`) at the
+  limit; stale `QUEUED` jobs are re-published with fresh task ids.
+- **Broker outage:** publish failure marks the durable job `QUEUED` with
+  `task_id=None` and `queue_unavailable` (generic message) and never fails a
+  webhook delivery; recovery re-publishes stuck queued jobs.
+- **Scheduling:** Celery Beat runs `purge-expired-logs` (bounded batches,
+  deletes storage artifacts and expired `workflow_logs` rows) and
+  `recover-stale-investigations` (stale running/queued jobs). Recovery commits
+  its plan before publishing tasks.
+- **Auto-enqueue policy:** completed `workflow_run` events with a failed
+  conclusion enqueue investigations only when Celery is enabled, repository
+  `monitoring_enabled` is true, and the installation is not suspended. Tasks
+  are published after the webhook transaction commits.
+- **API/authorization:** `POST .../investigation/queue` requires `developer`
+  (`202`, idempotent; `503 orchestration_not_configured` inline or dispatcher
+  absent; `409` forced while running); `GET .../investigation/status`
+  requires `viewer`. Both are tenant-scoped (`404` for other tenants).
+  `InvestigationJobOut` exposes status/timestamps/attempts/error codes and
+  messages but never `task_id` or secret-shaped fields.
+- **Tests:** `tests/unit/test_orchestration.py`,
+  `tests/integration/test_orchestration_jobs.py`,
+  `tests/integration/test_orchestration_api.py`,
+  `tests/integration/test_webhooks.py`, `tests/unit/test_config.py`.
+- **Known limits:** local Redis has no TLS (loopback-only); production Redis
+  must use `rediss://` on a private network (Phase 17); rate limiting remains
+  planned (Phase 15); one queue for all task classes; no audit events/actor
+  attribution yet.
 
 ## 3. Transport and HTTP hardening (implemented)
 
@@ -520,8 +585,8 @@ Investigation execution is synchronous until Celery workers arrive in Phase 11.
 | Area | Control | Phase |
 |---|---|---|
 | CSRF | Per-session CSRF token for browser mutations | 12 |
-| Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 11/15 |
-| Logs | Safe frontend text rendering (including evidence excerpts), worker task limits, scheduled retention, evidence retention review | 11/12/15 |
+| Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 15 |
+| Logs | Safe frontend text rendering (including evidence excerpts), evidence retention review | 12/15 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
 | CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Dependabot, pinned Actions | 18 |
@@ -533,6 +598,7 @@ cd backend
 uv run ruff check app tests
 uv run mypy app
 uv run pytest                       # skips DB tests without TEST_DATABASE_URL
+uv run alembic check                # models and migrations agree
 TEST_DATABASE_URL=... uv run pytest # full suite
 uv run --with pip-audit pip-audit
 uvx bandit -r app
