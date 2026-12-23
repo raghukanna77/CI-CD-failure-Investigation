@@ -7,12 +7,19 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import RedirectResponse
 
-from app.api.deps import CurrentUser, DbSession, SettingsDep, get_github_oauth_client
+from app.api.deps import (
+    CurrentSession,
+    CurrentUser,
+    DbSession,
+    SettingsDep,
+    get_github_oauth_client,
+)
 from app.core.exceptions import BadRequestError
 from app.integrations.github_oauth import GitHubOAuthClient
 from app.models.user import User
 from app.repositories.organizations import list_organizations_with_roles
 from app.schemas.auth import MembershipOut, MeResponse, UserOut
+from app.security.csrf import derive_csrf_token
 from app.services import auth as auth_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -108,6 +115,26 @@ def logout(request: Request, settings: SettingsDep, db: DbSession) -> Response:
         secure=settings.session_cookie_secure_resolved,
         samesite="lax",
     )
+    return response
+
+
+@router.get(
+    "/csrf",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Issue the CSRF header for the current session",
+    description=(
+        "Returns the per-session CSRF token in the `X-CSRF-Token` response "
+        "header. Browsers keep it in memory and send it on mutations."
+    ),
+)
+def csrf_token(request: Request, settings: SettingsDep, session_row: CurrentSession) -> Response:
+    raw_token = request.cookies.get(settings.session_cookie_name)
+    if not raw_token:
+        raise BadRequestError("A session cookie is required.")
+    token = derive_csrf_token(raw_token, secret_key=settings.secret_key_value)
+    response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    response.headers["X-CSRF-Token"] = token
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 

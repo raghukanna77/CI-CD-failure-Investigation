@@ -83,6 +83,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_body_bytes=settings.max_request_body_bytes,
         hsts=settings.hsts_enabled,
         cors_origins=settings.cors_allow_origins,
+        session_cookie_name=settings.session_cookie_name,
+        csrf_secret_key=(
+            settings.secret_key.get_secret_value()
+            if settings.secret_key and settings.secret_key.get_secret_value()
+            else None
+        ),
     )
     register_exception_handlers(app)
     app.include_router(health_router)

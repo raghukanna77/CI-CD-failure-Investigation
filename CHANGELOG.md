@@ -119,6 +119,34 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - Unit/integration tests for orchestration configuration, dispatcher, tasks,
   job state machine, API, webhook auto-enqueue, purge and recovery.
 
+- Frontend application (Phase 12) in `frontend/`: React 19 + TypeScript + Vite
+  SPA with GitHub sign-in entry point, organization/repository views with
+  monitoring toggle and role-gated controls, workflow run list/detail,
+  job/step display, redacted log viewer, deterministic log-signal analysis,
+  investigation report (classification, historical comparison, evidence,
+  ranked hypotheses with linked/contradicting evidence and uncertainty),
+  queued investigation status polling, manual queue/retry with inline fallback
+  when no task queue is configured, GitHub App install/sync/unlink page and
+  member role management. Safe text rendering only (no
+  `dangerouslySetInnerHTML`), allowlisted external URLs, memory-only CSRF
+  header with one refresh/retry on `csrf_failed`, no auth data in browser
+  storage.
+- Frontend tooling: typed fetch client mirroring backend schemas, custom
+  responsive CSS, TypeScript `tsc --noEmit`, ESLint, Vitest + Testing Library
+  tests, Vite production build and dev proxy for `/api` and `/health`.
+- Stateless CSRF protection for cookie-authenticated mutations: per-session
+  HMAC token delivered in the `X-CSRF-Token` header of `GET
+  /api/v1/auth/csrf` (no-store), enforced in ASGI middleware in constant time
+  for unsafe methods when a session cookie is present (`403 csrf_failed`),
+  with the HMAC-authenticated webhook exempt; CORS exposes `X-CSRF-Token`.
+- Backend CSRF tests (token issuance, missing/wrong token rejection, safe GET
+  allowance, valid token acceptance, webhook exemption) and frontend tests
+  (API client CSRF retry/error parsing, URL allowlists, unauthenticated login,
+  repository toggle with CSRF header, viewer read-only controls, queue to
+  inline fallback, escaped log/evidence rendering, log signal analysis, stored
+  log viewing, viewer report rendering); 454 backend tests and 12 frontend
+  tests passing.
+
 ### Security
 
 - `.env` is git-ignored and created with mode `600`.
@@ -155,12 +183,20 @@ versioning follows [Semantic Versioning](https://semver.org/).
   JSON-only serialization with no result backend, and Celery rejects eager mode
   and missing `REDIS_URL` in production; Redis URLs are `SecretStr` with
   scheme/host/port validation and hidden errors.
-- **Open:** CSRF token for browser mutations, rate limiting, CI scanning and
+- Per-session CSRF header enforced for cookie-authenticated mutations; the
+  token is derived from the session and `SECRET_KEY`, kept only in frontend
+  module memory, and never in browser storage. Frontend renders all log,
+  evidence and report content as escaped text and allowlists external URLs.
+- **Open:** rate limiting, CI scanning, static-hosting CSP/security headers and
   container images; tracked in `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 
-- No frontend yet; background workers require Redis and separate Celery worker/beat processes once `ORCHESTRATION_BACKEND=celery` is enabled.
+- Frontend production static hosting (and its CSP/security headers) is not
+  set up yet (Phase 17); local development uses the Vite dev server/proxy.
+  Browser E2E tests arrive in Phase 14. Background workers require Redis and
+  separate Celery worker/beat processes once `ORCHESTRATION_BACKEND=celery` is
+  enabled.
 - Parsed log signals are computed on demand; bounded redacted evidence
   excerpts are persisted in `evidence_items` and share the report/run
   lifecycle.

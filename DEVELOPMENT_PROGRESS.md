@@ -912,30 +912,157 @@ end-to-end GitHub auto-enqueue against a real webhook was not run.
   injected clients only); full end-to-end webhook -> worker -> report against
   GitHub has not been run.
 
+## Phase 12 - frontend application and CSRF protection (complete)
+
+### Why / what / how
+
+- **Why React + TypeScript + Vite:** the product is an authenticated dashboard
+  over an existing versioned API. A static SPA keeps one deployable backend,
+  avoids a second server runtime, and gives strict typing against the Pydantic
+  wire contracts. React escapes all text by default; avoiding
+  `dangerouslySetInnerHTML` removes the easiest stored-XSS path for untrusted CI
+  logs. Vite provides a fast dev server with an `/api` + `/health` proxy so
+  local development stays same-origin and needs no CORS relaxation.
+- **Why a stateless HMAC CSRF token:** `SameSite=Lax` alone is browser
+  defence-in-depth, not an application control. Deriving
+  `HMAC-SHA256(SECRET_KEY, "csrf:" + session_cookie)` binds the token to the
+  exact server-side session without a new table or cleanup job. The token is
+  returned only in the `X-CSRF-Token` response header of an authenticated
+  `GET /api/v1/auth/csrf` (`Cache-Control: no-store`) and kept in frontend
+  module memory, never browser storage. Alternatives (double-submit cookie,
+  server-side token table, bearer token in `localStorage`) were rejected in
+  `docs/adr/0005-frontend-and-csrf.md`.
+- **Security principle:** the UI only disables or hides controls by role; the
+  backend remains authoritative and tenant-scoped. External URLs are
+  allowlisted by host/protocol, and logs/evidence are displayed in `<pre>` as
+  React text nodes. No GitHub tokens, session cookies or CSRF tokens are
+  exposed to page scripts or storage.
+
+### Backend changes
+
+- `app/security/csrf.py`: `derive_csrf_token` and constant-time
+  `csrf_tokens_match`.
+- `app/api/middleware.py`: `CSRFMiddleware` checks unsafe methods carrying a
+  session cookie for a matching `X-CSRF-Token` header and returns
+  `403 csrf_failed` with the standard error envelope. Safe methods and
+  requests without a session cookie pass through (auth dependencies still
+  return `401`); `POST /api/v1/webhooks/github` is exempt because it uses
+  HMAC-SHA256 over the raw body. Middleware order is now RequestID ->
+  SecurityHeaders -> CORS -> CSRF -> BodySizeLimit -> app so CORS headers cover
+  CSRF errors.
+- `app/api/v1/auth.py`: authenticated `GET /api/v1/auth/csrf` returns `204`
+  with `X-CSRF-Token` and `Cache-Control: no-store`.
+- CORS exposes `X-CSRF-Token` and allows it in request headers for explicitly
+  configured origins (wildcards still rejected at startup).
+- Integration tests in `tests/integration/test_auth.py`: token issuance only
+  for authenticated sessions, missing/wrong token rejected, safe GET allowed,
+  valid token accepted, webhook exemption with a stale cookie. Existing
+  integration fixtures now obtain and send the CSRF header.
+
+### Frontend (`frontend/`)
+
+- Stack: React 19.3.1, React Router 7.18.8, Vite 8.4.5, TypeScript 6.0.3,
+  Vitest 5.1.2 + Testing Library + jsdom, ESLint 10 + typescript-eslint. Custom
+  responsive CSS with system fonts and no CDN/UI framework dependency.
+- `src/api/types.ts` mirrors the backend schemas; `src/api/client.ts` is a
+  typed fetch client with `credentials: "include"`, memory-only CSRF header,
+  one refresh/retry on `csrf_failed`, standard error-envelope parsing and a
+  `cifi:unauthorized` event on `401`.
+- `src/auth/AuthProvider.tsx` loads `/auth/me`, primes `/auth/csrf`, handles
+  logout and clears identity/csrf on unauthorized events.
+- Pages: login, repositories (monitoring toggle, role gating), repository runs
+  (conclusion filter, GitHub sync), run detail (jobs/steps, redacted log
+  viewer, deterministic parsed signal analysis, investigation status polling
+  every 3s while active, manual queue/retry with automatic inline fallback on
+  `503 orchestration_not_configured`, report with classifications, historical
+  comparisons, evidence and ranked hypotheses with linked evidence and
+  uncertainty), GitHub integration (install/sync/unlink, confirm-before-unlink)
+  and members (role changes/removal for permitted roles).
+- Safe rendering helpers (`src/components/InvestigationReportView.tsx`,
+  `JobLogPanel.tsx`, `src/lib/security.ts`): no `dangerouslySetInnerHTML`;
+  GitHub/avatar/install URL allowlists; role hierarchy mirrors backend
+  (`viewer < developer < admin < owner`).
+- Dev proxy (`vite.config.ts`) forwards `/api` and `/health` to
+  `http://127.0.0.1:8000`. `VITE_API_BASE_URL` is optional for separate-origin
+  deployments. `frontend/.env.example` and `frontend/README.md` document setup
+  and security properties.
+- Tests (`src/api/client.test.ts`, `src/lib/security.test.ts`,
+  `src/App.test.tsx`): CSRF header on unsafe requests only, 403 refresh/retry,
+  error parsing, logout clear/no storage, URL allowlists, unauthenticated
+  login entry, monitoring toggle with CSRF header, viewer read-only controls,
+  queue-to-inline fallback, escaped `<script>` in evidence/log output, signal
+  analysis, stored log viewing and viewer report view.
+
+### Verification (actually run)
+
+```text
+backend:
+  uv run ruff format app tests           (formatted)
+  uv run ruff check app tests            All checks passed!
+  uv run mypy app                        Success: no issues found in 87 source files
+  uv run pytest                          454 passed, 1 warning in 31.86s
+  uv run --with pip-audit pip-audit      No known vulnerabilities found
+  uvx bandit -q -r app                   clean (0 issues)
+
+frontend:
+  npm run typecheck                      tsc --noEmit clean
+  npm run lint                           eslint clean
+  npm test                               3 files, 12 tests passed
+  npm run build                          vite build succeeded
+                                         dist JS 307.36 kB (93.53 kB gzip), CSS 14.85 kB
+  npm audit --audit-level=high           found 0 vulnerabilities
+
+local smoke (uvicorn :8000 + vite :5173, real Postgres):
+  GET http://localhost:5173/             <title>CI Failure Investigator</title>
+  GET http://localhost:5173/health       {"status":"ok",...,"environment":"development"}
+  GET http://localhost:5173/health/ready {"status":"ok","checks":{"database":"ok"}}
+  GET /api/v1/auth/me via proxy          401 unauthenticated
+  PATCH /api/v1/repositories/<uuid>      401 unauthenticated (no cookie)
+```
+
+Live GitHub OAuth login was not exercised because no real OAuth/App
+credentials are available; OAuth flows remain covered by mocked-transport
+integration tests, and CSRF was verified by backend integration tests and
+frontend client tests with mocked `fetch`.
+
+### Not done in Phase 12 (tracked)
+
+- Playwright browser E2E tests (Phase 14).
+- Static production hosting for `frontend/dist` with a restrictive CSP and
+  security headers (Phase 17); the API already sends CSP/security headers.
+- Rate limiting (Phase 15), observability (Phase 16), CI/CD (Phase 18).
+- Real GitHub OAuth login end-to-end without credentials.
+- Frontend tests use a mocked `fetch` boundary; no live backend browser test
+  beyond the curl/vite proxy smoke above.
+
 ## Security integration
 
 ### Threat model
 
-`docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register.
+`docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register
+(v1.9, through Phase 12).
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
-(session security), T04 (webhook replay), T05 (mass assignment), T08 (secret
-leakage via logs/errors), T09 (tenant isolation across org/member/repo/run/job/
-log/investigation/queue/status endpoints), T10 (pattern-based log secret
-redaction before storage; evidence messages use redacted bounded excerpts),
-T11 (tokens never exposed), T12 (health payload disclosure), T13 (ingestion/
-parser/classifier/comparison/evidence bounds plus worker time limits, retry
-bounds, stale recovery and batched purge), T16 (SQL injection by construction),
-T22 (installation hijacking), T23 (broker/task-input hardening: JSON-only
-broker, no result backend, loopback password-protected Redis, durable job row
-required before a worker task can act, no secrets/exception details in job
-errors); T06 partial (backend ANSI/control stripping and bounded evidence
-messages; frontend rendering pending); T07 partial (investigation jobs/
-reports/engine version/evidence/hypotheses exist; no audit events/actor
-attribution); T14 mitigated by design (no archive extraction; local storage
-path guards); T15 partial (body caps + webhook HMAC + post-commit queue
-handoff; rate limiting planned Phase 15); T18 planned (Phase 17); T19 partial
-(deterministic parser/classifier/comparison/evidence/hypotheses treat log text
-as data; hypothesis descriptions never echo excerpts; LLM adapter not built).
+(session security), T04 (webhook replay), T05 (mass assignment), T06
+(backend ANSI/control stripping, bounded evidence, React text rendering and
+URL allowlists; static-hosting CSP planned Phase 17), T08 (secret leakage via
+logs/errors), T09 (tenant isolation across org/member/repo/run/job/log/
+investigation/queue/status endpoints), T10 (pattern-based log secret redaction
+before storage; evidence messages use redacted bounded excerpts), T11 (tokens
+never exposed; frontend never stores auth data), T12 (health payload
+disclosure), T13 (ingestion/parser/classifier/comparison/evidence bounds plus
+worker time limits, retry bounds, stale recovery and batched purge), T16 (SQL
+injection by construction), T21 (per-session HMAC CSRF header required on
+cookie-authenticated mutations; frontend memory-only token), T22 (installation
+hijacking), T23 (broker/task-input hardening: JSON-only broker, no result
+backend, loopback password-protected Redis, durable job row required before a
+worker task can act, no secrets/exception details in job errors);
+T07 partial (investigation jobs/reports/engine version/evidence/hypotheses
+exist; no audit events/actor attribution); T14 mitigated by design (no archive
+extraction; local storage path guards); T15 partial (body caps + webhook HMAC +
+post-commit queue handoff; rate limiting planned Phase 15); T18 planned (Phase
+17); T19 partial (deterministic parser/classifier/comparison/evidence/
+hypotheses treat log text as data; hypothesis descriptions never echo
+excerpts; LLM adapter not built).
 
 ### Baseline scans
 
@@ -946,6 +1073,9 @@ No known vulnerabilities found
 $ uvx bandit -r app -f json
 errors: 0
 results: 0
+
+$ (cd frontend && npm audit --audit-level=high)
+found 0 vulnerabilities
 ```
 
 ## Known issues
@@ -960,6 +1090,9 @@ results: 0
    worker|beat`) and are not yet containerized (Phase 17).
 5. `pytest` collection of DB tests requires `TEST_DATABASE_URL`; without it
    those tests are skipped (by design).
+6. The frontend requires Node 24/npm 11 locally; production static hosting and
+   its CSP/security headers are not configured until Phase 17. Browser E2E
+   tests arrive in Phase 14.
 
 ## Technical debt
 
@@ -981,6 +1114,8 @@ results: 0
 | Real worker end-to-end tested with missing-run smoke task only | Integration tests use eager/fake dispatcher against real PostgreSQL; real broker path verified for publish/consume/execute safely | Phase 17 staging |
 | No audit events/actor attribution for investigation transitions | Durable job state machine and reports exist; audit log table not yet written by these routes | Phase 15 |
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
+| Frontend tests use mocked fetch; no browser E2E yet | Component/client tests cover key flows; Playwright E2E is scheduled next | Phase 14 |
+| Frontend served only by Vite dev/preview locally | Production static hosting with CSP/security headers belongs to deployment wiring | Phase 17 |
 
 ## Outstanding decisions
 
@@ -996,19 +1131,20 @@ results: 0
    (Phase 10+).
 5. **Retention defaults** - **decided**: 30 days (`LOG_RETENTION_DAYS`),
    configurable; purge scheduling is enabled with workers in Phase 11.
+6. **Frontend/CSRF strategy** - **decided**: React 19 + TypeScript + Vite
+   SPA; stateless per-session HMAC `X-CSRF-Token` header kept only in frontend
+   module memory; `SameSite=Lax` remains defence in depth
+   (`docs/adr/0005-frontend-and-csrf.md`).
 
 ## Next implementation task
 
-**Phase 12 - Frontend application**:
+**Phase 13 - API documentation**:
 
-1. Build the React frontend (repository onboarding/monitoring, run list and
-   detail, log viewer with safe text rendering of redacted logs/evidence,
-   investigation report with classification/comparison/evidence/hypotheses,
-   queued job status and manual queue/retry controls).
-2. Add CSRF protection for cookie-authenticated mutations, align CORS/CSP for
-   the frontend origin, and keep secrets/installation tokens out of browser
-   storage.
-3. Add frontend tests (component/unit and E2E foundations) and integrate with
-   backend APIs; document setup, environment variables and `npm audit`/lint.
-4. Update docs, threat model (T06/T21), security architecture, progress and
-   changelog.
+1. Produce comprehensive API reference documentation covering every endpoint,
+   parameters, request/response schemas, error envelope and status codes,
+   RBAC/tenant rules, pagination/limits, queue/status semantics and examples.
+2. Reuse the generated OpenAPI schema and document authentication, session
+   cookies, CSRF header requirements, webhook HMAC signature verification and
+   investigation report contracts.
+3. Add documentation verification (schema/response examples, OpenAPI snapshot
+   or docs build check) and update README/DEVELOPMENT_PROGRESS/CHANGELOG.

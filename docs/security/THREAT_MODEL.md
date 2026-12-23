@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.8
+- **Version:** 1.9
 - **Date:** 2026-12-23
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 11
-  and the planned Phase 12-17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 12
+  and the planned Phase 13-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,10 +11,15 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 11)
+### Implemented today (through Phase 12)
 
 ```
-Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
+Developer ──HTTPS/HTTP──> React SPA (Vite dev server in development)
+   │                         └─ typed fetch client: session cookie + memory-only X-CSRF-Token
+   └──/api/v1/* (Vite proxy or same-origin reverse proxy)
+                               │
+                               v
+                          FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
                                │                        └─ durable investigation_jobs, log metadata, reports/classifications/comparisons/evidence/hypotheses
                                ├── /health, /health/ready
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
@@ -62,7 +67,6 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 - Redis-backed rate limiting (Phase 15); dedicated worker/beat containers and
   production Redis TLS (Phase 17).
 - Audit events/actor attribution for investigation transitions (Phase 15).
-- React frontend (Phase 12).
 - Application containers (Phase 17).
 
 Threats below cover both what exists and what is about to be built, because
@@ -90,15 +94,15 @@ security decisions made in Phase 3-6 are expensive to reverse.
 
 | ID | Boundary | Protocol / auth today | Status |
 |---|---|---|---|
-| B1 | Browser → frontend | HTTPS (planned) | Not built |
-| B2 | Frontend → backend API | HTTPS + session cookie (SameSite=Lax) | Partial (CSRF token planned; frontend not built) |
+| B1 | Browser → frontend | React SPA over HTTP on Vite dev proxy locally; HTTPS + static hosting with CSP/security headers in production | Implemented (Phase 12); production TLS/CSP hosting planned Phase 17 |
+| B2 | Frontend → backend API | Same-origin `/api` proxy (HTTP local, HTTPS production) + `HttpOnly`/`SameSite=Lax` session cookie + per-session `X-CSRF-Token` header on unsafe methods | Implemented (Phase 12); production TLS planned Phase 17 |
 | B3 | Backend → PostgreSQL | TCP + password; `SecretStr`; loopback-only locally | Partial (no TLS locally, single DB role) |
-| B4 | Backend → Redis | TCP + password (planned) | Not built |
-| B5 | Backend → Celery workers | Redis broker (planned) | Not built |
+| B4 | Backend → Redis | TCP + password, loopback-bound locally (Redis 7, AOF) | Implemented locally (Phase 11); TLS/private network planned Phase 17 |
+| B5 | Backend → Celery workers | Redis broker, JSON-only serialization, durable PostgreSQL job guard, idempotent workers | Implemented (Phase 11) |
 | B6 | Backend → GitHub API | HTTPS + App JWT (RS256, 9 min) / cached installation token | Implemented |
 | B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 over raw body; delivery ID idempotency; 1 MB body cap | Implemented (rate limiting planned) |
-| B8 | GitHub logs → redaction/storage/parser | Untrusted bytes; bounded download, control-sequence stripping and secret redaction before storage; deterministic bounded parser | Implemented Phase 6-7 |
-| B9 | Containers → host | Docker isolation | Partial (Postgres only; no app image yet) |
+| B8 | GitHub logs → redaction/storage/parser | Untrusted bytes; bounded download, control-sequence stripping and secret redaction before storage; deterministic bounded parser; frontend renders as escaped text | Implemented Phases 6-12 |
+| B9 | Containers → host | Docker isolation | Partial (Postgres/Redis local containers; no app image yet, Phase 17) |
 
 ## 4. Attacker capabilities
 
@@ -218,7 +222,7 @@ Planned / Accepted.
   frontend renders as text (no `dangerouslySetInnerHTML`); CSP.
 - **Verification test:** fixture log with `\x1b[2J`, `<script>`, OSC 8 hyperlinks
   → output contains no control bytes or markup.
-- **Status:** **Partial — Phase 6 backend implemented.** `app/security/redaction.py`
+- **Status:** **Implemented (app-level) — Phases 6, 8, 10, 12.** `app/security/redaction.py`
   strips ANSI CSI/OSC sequences, C0/DEL control bytes, carriage returns and
   bidi/zero-width format characters before storage; logs are stored as plain
   text and returned as JSON string content (never HTML). Markup such as
@@ -235,8 +239,19 @@ Planned / Accepted.
   Phase 10 evidence messages are built from redacted stored-log excerpts,
   stripped of control characters and capped at 500 chars
   (`tests/unit/test_hypotheses.py::test_evidence_messages_are_bounded_and_control_characters_removed`),
-  and hypothesis descriptions never echo excerpts. Frontend rendering remains
-  pending (Phase 12).
+  and hypothesis descriptions never echo excerpts.
+  **Phase 12 frontend:** all log, signal, evidence, comparison and hypothesis
+  strings are rendered as React text nodes; there is no
+  `dangerouslySetInnerHTML` in the codebase. Log/evidence excerpts are shown
+  in `<pre>` elements and markup remains literal text (React escapes it).
+  External links are restricted to `https://github.com` / `https://www.github.com`,
+  avatars to `https://avatars.githubusercontent.com`, and GitHub App
+  installation URLs to GitHub (`frontend/src/lib/security.ts`). Tests:
+  `frontend/src/App.test.tsx` (a log/evidence message containing
+  `<script>alert(1)</script>` is rendered as text and no `<script>` element is
+  created), `frontend/src/lib/security.test.ts` (javascript/http/host-spoofed
+  URLs rejected). Static-hosting CSP and security headers for the built SPA
+  remain **Planned** (Phase 17).
 
 ### T07 — No audit trail for investigations (Repudiation) — Medium
 
@@ -289,8 +304,13 @@ Planned / Accepted.
   tenant in one query (`WHERE id = :id AND installation_id IN (user's
   installations)`); return `404` rather than `403` to avoid existence leaks;
   tests with two tenants.
-- **Verification test:** `tests/security/test_tenant_isolation.py` (planned)
-  asserts 404 for every cross-tenant object type.
+- **Verification test:** cross-tenant integration tests assert `404` for
+  organization/member/repository (`tests/integration/test_authorization.py`),
+  run/job/log (`test_workflows_api.py`), investigation/queue/status
+  (`test_investigations_api.py`, `test_orchestration_api.py`), comparison
+  baseline selection (`test_comparisons_api.py`) and evidence/hypotheses
+  (`test_evidence_api.py`). Every new repository-scoped route must add the same
+  cross-tenant assertion.
 - **Status:** **Implemented for the current API surface — Phases 3/6/8/9/10.**
   Tested for organization, member and repository endpoints
   (`test_authorization.py`), run/job/log endpoints (`tests/integration/
@@ -474,8 +494,9 @@ Planned / Accepted.
 - **Mitigation:** do not extract untrusted archives to the filesystem; if
   unavoidable, validate each member path resolves inside a temp root, cap
   uncompressed size and file count, reject symlinks.
-- **Verification test:** `tests/security/test_archive_security.py` with
-  traversal and bomb fixtures.
+- **Verification test:** no archive ingestion path exists; local storage
+  traversal/symlink guards are covered by
+  `tests/unit/test_log_storage.py`.
 - **Status:** **Mitigated by design — Phase 6 (no archive extraction).** GitHub
   job logs are fetched as plain text from the logs redirect, not as archives, so
   no zip/tar extraction exists. Local log storage uses server-generated keys,
@@ -587,17 +608,35 @@ Planned / Accepted.
 
 ### T21 — CSRF on cookie-authenticated mutations (Spoofing) — Medium
 
-- **Component:** cookie-authenticated `POST`/`PATCH`/`DELETE` endpoints.
+- **Component:** cookie-authenticated `POST`/`PATCH`/`DELETE` endpoints and the
+  frontend API client.
 - **Scenario:** a malicious site makes the victim's browser send a
   state-changing request with the session cookie.
-- **Mitigation (implemented):** `SameSite=Lax` on the session cookie blocks
-  cross-site POSTs in modern browsers; CORS is deny-by-default; request bodies
-  are JSON with `extra="forbid"`.
-- **Planned:** dedicated CSRF token (`X-CSRF-Token`) bound to the session for
-  browser mutations when the frontend lands (Phase 12).
-- **Verification test:** planned `test_csrf.py` - missing/mismatched token
-  rejected with 403.
-- **Status:** **Partial.** SameSite=Lax only; token planned Phase 12.
+- **Mitigation (implemented — Phase 12):**
+  - Per-session CSRF token: `HMAC-SHA256(SECRET_KEY, "csrf:" + raw_session_cookie)`
+    in `app/security/csrf.py`. It is stateless, bound to the exact session, and
+    compared in constant time.
+  - `GET /api/v1/auth/csrf` (authenticated) returns the token only in the
+    `X-CSRF-Token` response header with `Cache-Control: no-store`. A
+    cross-site attacker cannot read the response due to the same-origin policy.
+  - `CSRFMiddleware` (`app/api/middleware.py`) rejects unsafe methods that
+    carry a session cookie without a matching `X-CSRF-Token` header with
+    `403 csrf_failed` (standard error envelope, no token values logged).
+    Unauthenticated calls still receive `401` from auth dependencies.
+  - `POST /api/v1/webhooks/github` is exempt because it authenticates with
+    HMAC-SHA256 over the raw body, not a session cookie.
+  - Frontend stores the token only in module memory, sends it on
+    `POST`/`PATCH`/`DELETE`, and refreshes/retries once on `403 csrf_failed`.
+  - Defence in depth retained: `SameSite=Lax` cookie, deny-by-default CORS
+    with explicit origin allowlist (wildcards rejected), JSON bodies with
+    `extra="forbid"`.
+- **Verification tests:** `backend/tests/integration/test_auth.py`
+  (`test_csrf_header_is_issued_only_for_authenticated_sessions`,
+  `test_cookie_authenticated_mutations_require_matching_csrf_header`,
+  `test_webhook_endpoint_is_exempt_from_session_csrf_check`) and
+  `frontend/src/api/client.test.ts`
+  (`refreshes the CSRF token once and retries after a csrf_failed 403`).
+- **Status:** **Implemented — Phase 12.**
 
 ## 6. Security assumptions
 
@@ -617,7 +656,7 @@ Planned / Accepted.
 
 | Limitation | Impact | Revisit |
 |---|---|---|
-| CSRF token for browser mutations | `SameSite=Lax` only; cross-site POSTs blocked by modern browsers | Phase 12 |
+| Static frontend hosting CSP/security headers | The SPA has no HTML injection path and React escapes text, but the production static server's CSP/headers are not configured yet | Phase 17 |
 | No rate limiting on API/auth/GitHub/webhook endpoints | Do not expose publicly until implemented; webhook requires a valid HMAC signature and is body-capped; queue/status endpoints require auth/RBAC | Phase 15 |
 | Webhook payloads stored verbatim (bounded by `WEBHOOK_MAX_BODY_BYTES`) | Payloads of ignored events are retained in `webhook_deliveries` until retention jobs exist | Phase 6/11 |
 | Webhook metadata ingestion is synchronous in the request | Investigations are handed off to Celery after commit in celery mode, but bursts still hold DB connections briefly | Phase 15 |
@@ -627,7 +666,7 @@ Planned / Accepted.
 | No TLS to PostgreSQL locally | Loopback only | Phase 17 |
 | Secret detection is pattern-based | Misses bespoke/encoded secrets; documented in T10 | Revisit with ruleset version bumps |
 | No audit trail for investigations | Durable job rows/reports exist but no actor events/audit log writes; forced reclassification and queued runs are not attributable | Phase 15 |
-| Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped redacted excerpts inherit log sensitivity; retention follows report/run lifecycle | Phase 12/15 |
+| Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped redacted excerpts inherit log sensitivity; retention follows report/run lifecycle | Phase 15 |
 | Optional LLM explanation adapter not built | Deterministic engine fully covers diagnosis/evidence/hypotheses; no LLM dependency or credential handling exists | Opt-in future |
 | Inline mode executes investigations synchronously | Development/manual fallback only; production requires Celery + Redis | Continuous, documented |
 | Local Redis has no TLS and uses a shared password | Loopback-bound dev broker only; production needs private network/TLS/ACLs | Phase 17 |
@@ -645,7 +684,7 @@ Planned / Accepted.
 | T03 | Session theft | High | **Implemented** | 3 |
 | T22 | Installation hijacking | High | **Implemented** | 4 |
 | T23 | Broker message forgery / task injection | Medium | **Implemented** (loopback/password Redis, JSON-only, durable-job guard, idempotency) | 11 |
-| T21 | CSRF on cookie mutations | Medium | Partial (SameSite=Lax) | 12 |
+| T21 | CSRF on cookie mutations | Medium | **Implemented** (per-session HMAC header, memory-only frontend token, webhook exempt) | 12 |
 | T08 | Secret leakage via logs/errors | High | **Implemented** | 1 |
 | T10 | Secrets in CI logs | High | **Implemented** (pattern-based) | 6/10 |
 | T11 | Token exposed to browser | High | **Implemented** | 4 |
@@ -655,7 +694,7 @@ Planned / Accepted.
 | T19 | Prompt injection | High | Partial (deterministic parser/classifier/comparison/hypotheses; no LLM yet) | 10 |
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
-| T06 | Log/terminal injection | Medium | Partial (backend strip + bounded evidence; frontend pending) | 6/8/10/12 |
+| T06 | Log/terminal injection | Medium | **Implemented** (backend strip/redaction + React text rendering/URL allowlists; static-hosting CSP Phase 17) | 6/8/10/12 |
 | T07 | Missing audit trail | Medium | Partial | 3/7/10 |
 | T15 | Unauthenticated DoS | Medium | Partial (body cap, webhook HMAC, post-commit queue handoff; rate limiting pending) | 15 |
 | T16 | SQL injection | Medium | Implemented by construction | - |
@@ -672,5 +711,6 @@ Re-run this threat model when:
 - log storage/parsing is added (Phase 6),
 - an LLM adapter is added (Phase 10),
 - the broker/worker topology or queue tasks change (Phase 11),
+- frontend routes, client-side rendering or CSRF/CORS handling change (Phase 12),
 - the first container image is built (Phase 17),
 - any new external integration or data store is introduced.

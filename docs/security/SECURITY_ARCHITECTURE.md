@@ -1,11 +1,12 @@
 # Security architecture
 
-- **Version:** 1.7
+- **Version:** 1.8
 - **Date:** 2026-12-23
-- **Scope:** controls implemented in the backend through Phase 11
-  (workflow/log retrieval, redaction, storage, deterministic parsing, failure
-  classification, historical comparison, evidence/hypotheses and Celery/Redis
-  investigation orchestration). Planned controls are labelled **Planned**.
+- **Scope:** controls implemented through Phase 12 (backend workflow/log
+  retrieval, redaction, storage, deterministic parsing, classification,
+  historical comparison, evidence/hypotheses, Celery/Redis orchestration, plus
+  the React frontend and CSRF protection). Planned controls are labelled
+  **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -53,11 +54,9 @@ Properties:
 
 **Not implemented / accepted for now:** PKCE is not used (GitHub's OAuth web
 flow does not require it for confidential clients; the client secret stays
-server-side). CSRF tokens for state-changing API requests are not implemented;
-`SameSite=Lax` blocks cross-site POSTs in modern browsers, but a dedicated
-CSRF token is **Planned** with the frontend (Phase 12) before cookie-auth
-mutations are exposed to browsers. Rate limiting on login/callback is
-**Planned** (Phase 11/15).
+server-side). Per-session CSRF headers for state-changing API requests are
+implemented (see section 2.9). Rate limiting on login/callback and other
+endpoints is **Planned** (Phase 15).
 
 ## 2. Authorization model (implemented)
 
@@ -555,16 +554,87 @@ Celery 5.7 + Redis 6 are used for **queueing only**; PostgreSQL
   planned (Phase 15); one queue for all task classes; no audit events/actor
   attribution yet.
 
+## 2.9 Frontend and CSRF protection (implemented — Phase 12)
+
+### CSRF model
+
+Cookie-authenticated mutations use a stateless, session-bound CSRF header:
+
+1. After login the SPA calls `GET /api/v1/auth/csrf` (authenticated, viewer
+   role). The response is `204` with `Cache-Control: no-store` and the token
+   only in the `X-CSRF-Token` header.
+2. The token is `HMAC-SHA256(SECRET_KEY, "csrf:" + raw_session_cookie)`
+   (`app/security/csrf.py`). No database table is needed, and rotating
+   `SECRET_KEY` invalidates outstanding tokens.
+3. `CSRFMiddleware` (`app/api/middleware.py`) allows safe methods
+   (`GET`/`HEAD`/`OPTIONS`) and requests without a session cookie (those fail
+   `401` from the auth dependency). Any unsafe method (`POST`/`PUT`/`PATCH`/
+   `DELETE`) carrying a session cookie must present a matching `X-CSRF-Token`
+   header, compared in constant time; otherwise it returns
+   `403 csrf_failed` using the standard error envelope.
+4. `POST /api/v1/webhooks/github` is explicitly exempt because it is verified
+   by HMAC over the raw body and never authenticates with a session cookie.
+5. The SPA keeps the token only in module memory (`frontend/src/api/client.ts`),
+   attaches it to unsafe requests, and refreshes/retries once on
+   `403 csrf_failed`. It never writes tokens or user data to `localStorage` or
+   `sessionStorage`.
+6. CORS exposes `X-CSRF-Token` for allowed origins; wildcard origins are
+   rejected at startup. Defence in depth retains `SameSite=Lax`, JSON bodies,
+   and `extra="forbid"` request schemas.
+
+Why not double-submit cookies or a server-side token table: the HMAC header
+needs no extra state, is unreadable to cross-site scripts because the session
+cookie is `HttpOnly` and the endpoint response is protected by the same-origin
+policy, and cannot be forged without `SECRET_KEY`. See
+`docs/adr/0005-frontend-and-csrf.md`.
+
+### Frontend rendering and URL safety
+
+- React 19 + TypeScript + Vite SPA; no UI framework, no CDN assets, no
+  `dangerouslySetInnerHTML` anywhere. Logs, parsed signal excerpts, evidence
+  messages, report summaries, hypotheses, comparisons and repository metadata
+  render as escaped text nodes.
+- External links are allowlisted: `https://github.com` / `https://www.github.com`
+  for run links and GitHub App install URLs, and
+  `https://avatars.githubusercontent.com` for avatars
+  (`frontend/src/lib/security.ts`). Non-HTTPS, `javascript:`, host-spoofed and
+  arbitrary URLs are rejected.
+- Role gating in the UI only disables/hides controls; the API enforces RBAC and
+  tenant isolation on every request. Cross-tenant resources return `404`.
+- Session identity is loaded from `GET /api/v1/auth/me`; a `401` anywhere
+  clears local identity via the `cifi:unauthorized` event.
+- The dev server proxies `/api` and `/health` to the backend so the browser
+  stays same-origin. Separate-origin deployments must set
+  `CORS_ALLOW_ORIGINS` and build with `VITE_API_BASE_URL`.
+- **Planned (Phase 17):** static hosting for `frontend/dist` with a restrictive
+  `Content-Security-Policy` and the same defensive headers as the API; the API
+  already sends its own CSP and headers.
+
+### Tests
+
+- Backend: `tests/integration/test_auth.py` covers CSRF issuance (204,
+  `no-store`, 64-char header, not equal to the session cookie), missing/wrong
+  token `403`, safe `GET` allowance, valid token acceptance, and webhook
+  exemption; all cookie-authenticated integration fixtures obtain and send the
+  header.
+- Frontend: `src/api/client.test.ts` (CSRF header only on unsafe requests,
+  single refresh/retry on `csrf_failed`, error envelope parsing, logout clears
+  token, no browser storage), `src/lib/security.test.ts` (URL allowlists),
+  `src/App.test.tsx` (login entry, CSRF header on monitoring toggle, viewer
+  controls disabled, queue-to-inline fallback, report/log rendering with
+  escaped `<script>`, log analysis and stored-log viewing, viewer report view).
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |
 |---|---|
 | Security headers | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin` |
-| CSP | `default-src 'none'; frame-ancestors 'none'` on API responses; docs pages excluded |
+| CSP | `default-src 'none'; frame-ancestors 'none'` on API responses; docs pages excluded. Static SPA hosting CSP is **Planned** (Phase 17) |
 | HSTS | `max-age=63072000; includeSubDomains` when `ENVIRONMENT=production` |
 | CORS | Deny-by-default; explicit origin allowlist via `CORS_ALLOW_ORIGINS`; `*` rejected at startup because credentials are allowed |
 | Request IDs | `X-Request-ID` accepted only if `[A-Za-z0-9._-]{1,64}`, otherwise generated; echoed on all responses including 404/413; attached to log records via `ContextVar` |
 | Body limit | `MAX_REQUEST_BODY_BYTES` (default 1 MB); checks `Content-Length` and counts chunked bytes; returns `413` envelope |
+| CSRF | Per-session HMAC `X-CSRF-Token` required on cookie-authenticated unsafe methods (`403 csrf_failed`); webhook HMAC endpoint exempt; token issued in response header with `no-store` |
 | Docs exposure | `/docs`, `/redoc`, `/openapi.json` disabled by default in production; `DOCS_ENABLED` overrides |
 | Error responses | Uniform envelope; validation errors stripped to location/message/type; unexpected exceptions return generic 500 and are logged server-side |
 | Secrets | `DATABASE_URL`, `GITHUB_OAUTH_CLIENT_SECRET`, `SECRET_KEY`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` and `LOG_S3_SECRET_ACCESS_KEY` are `SecretStr`; settings validation uses `hide_input_in_errors=True`; `SECRET_KEY` (>= 32 chars) is required in production and whenever OAuth is configured; `GITHUB_WEBHOOK_SECRET` is required in production when the GitHub App is configured |
@@ -584,9 +654,9 @@ Celery 5.7 + Redis 6 are used for **queueing only**; PostgreSQL
 
 | Area | Control | Phase |
 |---|---|---|
-| CSRF | Per-session CSRF token for browser mutations | 12 |
 | Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 15 |
-| Logs | Safe frontend text rendering (including evidence excerpts), evidence retention review | 12/15 |
+| Logs / evidence | Evidence retention review (frontend rendering is implemented as text) | 15 |
+| Frontend hosting | Static SPA serving with restrictive CSP and security headers | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
 | CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Dependabot, pinned Actions | 18 |
@@ -602,4 +672,11 @@ uv run alembic check                # models and migrations agree
 TEST_DATABASE_URL=... uv run pytest # full suite
 uv run --with pip-audit pip-audit
 uvx bandit -r app
+
+cd ../frontend
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npm audit --audit-level=high
 ```

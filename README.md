@@ -5,14 +5,16 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-11 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-12 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
-> hypotheses, and Celery/Redis investigation orchestration with durable jobs,
-> retries, recovery and scheduled log purge are implemented and tested. The
-> frontend and deployment are not implemented yet. See
-> [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> hypotheses, Celery/Redis investigation orchestration with durable jobs,
+> retries, recovery and scheduled log purge, and the React/TypeScript frontend
+> with CSRF protection are implemented and tested. API reference docs (Phase
+> 13), browser E2E tests (Phase 14), security hardening such as rate limiting
+> (Phase 15), observability (Phase 16) and deployment wiring (Phase 17) are not
+> implemented yet. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -24,8 +26,10 @@ diagnosis instead of a single guessed root cause.
 | Database | PostgreSQL 16 |
 | ORM / migrations | SQLAlchemy 2.0, Alembic, psycopg 3 |
 | Background jobs | Celery 5.7 + Redis 7 (broker only; PostgreSQL is source of truth) |
+| Frontend | React 19, TypeScript, React Router 7, Vite 8 |
+| Frontend tests | Vitest, Testing Library, jsdom |
 | Tests | Pytest, HTTPX/TestClient, pytest-cov |
-| Quality | Ruff, mypy |
+| Quality | Ruff, mypy, ESLint, TypeScript `tsc --noEmit` |
 | Local infrastructure | Docker Compose |
 
 ## Repository layout
@@ -47,17 +51,29 @@ ci-failure-investigator/
 │   │   └── main.py         # application factory / composition root
 │   ├── alembic/            # migrations
 │   └── tests/              # unit + integration
+├── frontend/
+│   ├── src/
+│   │   ├── api/            # typed fetch client (memory-only CSRF header)
+│   │   ├── auth/           # session context and provider
+│   │   ├── components/     # shell, report, job/log panels, states
+│   │   ├── lib/            # formatting, URL allowlists
+│   │   ├── pages/          # login, repos, runs, GitHub, members
+│   │   └── test/           # Vitest setup, fixtures, fetch harness
+│   ├── .env.example
+│   └── vite.config.ts      # dev proxy /api and /health -> :8000
 ├── docs/                   # architecture, database, security, ADRs
 ├── infrastructure/         # deployment assets (later phases)
 ├── docker-compose.yml      # local PostgreSQL + Redis
 └── .env.example
 ```
 
-The frontend (`frontend/`) is added in Phase 12.
+See [frontend/README.md](frontend/README.md) for frontend pages, security model
+and commands.
 
 ## Prerequisites
 
 - Python 3.12 or newer, and [uv](https://docs.astral.sh/uv/)
+- Node.js 24 and npm 11 (for the frontend)
 - Docker Desktop (or any Docker engine with Compose v2)
 - Git
 
@@ -108,7 +124,19 @@ installations. Broker failure never fails a webhook; the durable job remains
 queued for recovery. Production requires `ORCHESTRATION_BACKEND=celery` and
 `REDIS_URL`; eager execution is rejected in production.
 
-Open <http://127.0.0.1:8000/docs> for Swagger UI.
+In a second terminal, start the frontend:
+
+```bash
+cd frontend
+npm install
+npm run dev        # http://localhost:5173, proxies /api and /health to :8000
+```
+
+Open <http://localhost:5173> for the app or <http://127.0.0.1:8000/docs> for
+Swagger UI. GitHub OAuth credentials are required for sign-in
+(`GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`,
+`GITHUB_OAUTH_REDIRECT_URI`, `SECRET_KEY`, `FRONTEND_URL`); without them the
+login endpoint returns `503 oauth_not_configured`.
 
 ## Configuration
 
@@ -159,7 +187,7 @@ and comments in [.env.example](.env.example) and
 | `GET` | `/health/ready` | Readiness. `200` when PostgreSQL answers, `503` otherwise. |
 | `GET` | `/docs` | Swagger UI (disabled in production unless `DOCS_ENABLED=true`) |
 | `GET` | `/openapi.json` | OpenAPI schema |
-| `*` | `/api/v1/auth/*` | GitHub OAuth login, callback, logout, current session |
+| `*` | `/api/v1/auth/*` | GitHub OAuth login, callback, logout, current session, `GET /csrf` token header |
 | `*` | `/api/v1/organizations/*` | Organisations, members, repositories, GitHub installations |
 | `GET/PATCH` | `/api/v1/repositories/{id}` | Repository read / monitoring toggle |
 | `GET` | `/api/v1/repositories/{id}/runs[/{run_id}]` | Workflow runs, jobs, steps, log metadata |
@@ -173,7 +201,10 @@ and comments in [.env.example](.env.example) and
 | `POST` | `/api/v1/webhooks/github` | HMAC-verified GitHub webhook receiver |
 
 Errors use one envelope: `{"error": {"code": "...", "message": "...", "details": [...]}}`.
-Full API documentation is produced in Phase 13.
+Cookie-authenticated mutations require the `X-CSRF-Token` header issued by
+`GET /api/v1/auth/csrf`; missing or mismatched tokens return
+`403 csrf_failed`. The webhook endpoint authenticates with HMAC instead and is
+exempt. Full API documentation is produced in Phase 13.
 
 ## Database
 
@@ -207,10 +238,22 @@ export TEST_DATABASE_URL="${DATABASE_URL%/*}/cifi_test"
 uv run pytest
 
 # Quality gates
+uv run ruff format --check app tests
 uv run ruff check app tests
 uv run mypy app
 uv run --with pip-audit pip-audit
 uvx bandit -r app
+```
+
+Frontend checks:
+
+```bash
+cd frontend
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npm audit --audit-level=high
 ```
 
 ## Troubleshooting
@@ -225,10 +268,14 @@ uvx bandit -r app
 | `503 orchestration_not_configured` on queue endpoint | `ORCHESTRATION_BACKEND=inline`; set `celery` + `REDIS_URL` and run a worker. |
 | Queue endpoint/job shows `queue_unavailable` | Redis is down or credentials differ; check `docker compose ps` and `REDIS_URL`; recovery re-publishes stale queued jobs. |
 | Celery worker cannot connect | Worker must load the same `.env` (`REDIS_URL` matching `REDIS_PASSWORD`); run from `backend/` with `ORCHESTRATION_BACKEND=celery`. |
+| `403 csrf_failed` from the browser | The `X-CSRF-Token` header is missing or stale; reload the app or call `GET /api/v1/auth/csrf` with the session cookie. The frontend refreshes and retries once automatically. |
+| Login redirects to the wrong origin | `FRONTEND_URL` must match the URL opened in the browser (`http://localhost:5173`, not `http://127.0.0.1:5173`). |
+| Browser CORS error in dev | Open the app through the Vite dev server (`npm run dev`) so `/api` is proxied same-origin; if serving on a separate origin, set `CORS_ALLOW_ORIGINS` explicitly. |
 
 ## Documentation
 
 - [Architecture overview](docs/architecture/overview.md)
 - [Database design proposal](docs/database/er-diagram.md)
 - [Architecture Decision Records](docs/adr/)
+- [Frontend guide](frontend/README.md)
 - [Progress log](DEVELOPMENT_PROGRESS.md)

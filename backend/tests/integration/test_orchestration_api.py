@@ -95,6 +95,9 @@ def _session(db: Session, user) -> str:
 
 def _as(client: TestClient, world: ApiWorld, login: str) -> None:
     client.cookies.set(SESSION_COOKIE, world.tokens[login], path="/")
+    csrf = client.get("/api/v1/auth/csrf")
+    assert csrf.status_code == 204
+    client.headers["X-CSRF-Token"] = csrf.headers["x-csrf-token"]
 
 
 def _url(world: ApiWorld, suffix: str = "") -> str:

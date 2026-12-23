@@ -113,6 +113,9 @@ def scenario(db_factory: sessionmaker[Session], api_settings: Settings) -> Scena
 
 def _as(client: TestClient, scenario: Scenario, role: str) -> TestClient:
     client.cookies.set(SESSION_COOKIE, scenario.tokens[role], path="/")
+    csrf = client.get("/api/v1/auth/csrf")
+    assert csrf.status_code == 204
+    client.headers["X-CSRF-Token"] = csrf.headers["x-csrf-token"]
     return client
 
 
@@ -265,6 +268,8 @@ def test_start_returns_503_when_app_not_configured(
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as client:
         client.cookies.set(SESSION_COOKIE, scenario.tokens["owner"], path="/")
+        csrf = client.get("/api/v1/auth/csrf")
+        client.headers["X-CSRF-Token"] = csrf.headers["x-csrf-token"]
         response = client.post(
             f"/api/v1/organizations/{scenario.org_id}/github/installations/start"
         )

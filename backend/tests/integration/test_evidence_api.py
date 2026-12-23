@@ -98,6 +98,9 @@ def world(db_factory: sessionmaker[Session], github_app_client: FakeGitHubAppCli
 
 def _as(client: TestClient, world: World, login: str = "alice") -> TestClient:
     client.cookies.set(SESSION_COOKIE, world.tokens[login], path="/")
+    csrf = client.get("/api/v1/auth/csrf")
+    assert csrf.status_code == 204
+    client.headers["X-CSRF-Token"] = csrf.headers["x-csrf-token"]
     return client
 
 

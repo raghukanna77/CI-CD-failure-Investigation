@@ -124,3 +124,33 @@ would turn a short database outage into a crash loop.
 3. Partition `workflow_runs`/`evidence` by time if volume demands it.
 4. Extract the investigation engine into its own service only if it needs
    independent scaling or a separate release cadence.
+
+
+## Frontend (Phase 12)
+
+The frontend is a separate Vite-built React 19 + TypeScript SPA in
+`frontend/`. It talks to the same-origin `/api/v1` API (proxied by Vite in
+development) using a typed client.
+
+| Module | Responsibility |
+|---|---|
+| `src/api/` | Wire types mirroring Pydantic schemas; fetch client with credentials, memory-only CSRF header and standard error envelope parsing |
+| `src/auth/` | Session loading (`GET /auth/me`), CSRF priming (`GET /auth/csrf`), logout, unauthorized event handling |
+| `src/components/` | App shell, route guard, report renderer, job/log panel, badges/alerts/states |
+| `src/pages/` | Login, repositories, workflow runs, run detail/investigation, GitHub integration, members |
+| `src/lib/` | Formatting/role helpers and external URL allowlists |
+
+Design choices:
+
+- **No UI framework or CDN assets.** Custom CSS and system fonts keep the
+  bundle small and avoid third-party runtime dependencies.
+- **Server is the authority.** Role checks in the UI only disable controls;
+  the API enforces RBAC and tenant scoping on every request.
+- **Untrusted text stays text.** React escapes all log/evidence/report strings;
+  no `dangerouslySetInnerHTML` is used, and external URLs are allowlisted.
+- **CSRF token in memory only.** The token is an HMAC of the session cookie,
+  returned in the `X-CSRF-Token` response header of an authenticated `GET
+  /api/v1/auth/csrf`; no token is written to browser storage.
+- **Polling over WebSockets.** While an investigation job is active the run
+  page polls its status endpoint; this needs no extra infrastructure and
+  stops on terminal states.

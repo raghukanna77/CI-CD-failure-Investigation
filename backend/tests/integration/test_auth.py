@@ -37,6 +37,9 @@ def _login(client: TestClient) -> None:
     state = _start_login(client)
     response = _complete_login(client, state)
     assert response.status_code == 302
+    csrf = client.get("/api/v1/auth/csrf")
+    assert csrf.status_code == 204
+    client.headers["X-CSRF-Token"] = csrf.headers["x-csrf-token"]
 
 
 def test_login_redirects_to_github_with_protected_state_cookie(api_client: TestClient) -> None:
@@ -348,3 +351,49 @@ def test_uuid_user_id_is_serialised(api_client: TestClient) -> None:
     _login(api_client)
     user_id = api_client.get("/api/v1/auth/me").json()["user"]["id"]
     uuid.UUID(user_id)  # raises if not a valid UUID
+
+
+def test_csrf_header_is_issued_only_for_authenticated_sessions(
+    api_client: TestClient,
+) -> None:
+    unauthenticated = api_client.get("/api/v1/auth/csrf")
+    assert unauthenticated.status_code == 401
+
+    _login(api_client)
+    response = api_client.get("/api/v1/auth/csrf")
+    assert response.status_code == 204
+    csrf_token = response.headers["x-csrf-token"]
+    assert len(csrf_token) == 64
+    assert response.headers["cache-control"] == "no-store"
+    assert api_client.cookies.get(SESSION_COOKIE) not in (csrf_token or "")
+
+
+def test_cookie_authenticated_mutations_require_matching_csrf_header(
+    api_client: TestClient,
+) -> None:
+    _login(api_client)
+    valid = api_client.headers.pop("X-CSRF-Token")
+
+    missing = api_client.post("/api/v1/auth/logout")
+    assert missing.status_code == 403
+    assert missing.json()["error"]["code"] == "csrf_failed"
+
+    wrong = api_client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": "wrong"})
+    assert wrong.status_code == 403
+
+    # GETs stay allowed without the header.
+    assert api_client.get("/api/v1/auth/me").status_code == 200
+
+    accepted = api_client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": valid})
+    assert accepted.status_code == 204
+
+
+def test_webhook_endpoint_is_exempt_from_session_csrf_check(
+    api_client: TestClient,
+) -> None:
+    # Webhooks authenticate with HMAC, not session cookies. Even with a stale
+    # session cookie present, the CSRF middleware must not mask the HMAC check.
+    api_client.cookies.set(SESSION_COOKIE, "stale-cookie", path="/")
+    response = api_client.post("/api/v1/webhooks/github", json={})
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_signature"
