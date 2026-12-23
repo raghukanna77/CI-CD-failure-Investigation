@@ -1,11 +1,11 @@
 # Security architecture
 
-- **Version:** 1.5
-- **Date:** 2026-12-22
-- **Scope:** controls implemented in the backend through Phase 9
+- **Version:** 1.6
+- **Date:** 2026-12-23
+- **Scope:** controls implemented in the backend through Phase 10
   (workflow/log retrieval, redaction, storage, deterministic parsing, failure
-  classification and historical comparison). Planned controls are labelled
-  **Planned**.
+  classification, historical comparison, evidence and hypotheses). Planned
+  controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -450,8 +450,45 @@ persists plans.
 - **Tests:** `tests/unit/test_comparison.py` and
   `tests/integration/test_comparisons_api.py`.
 
-Evidence persistence and hypotheses are **Planned** (Phase 10); synchronous
-execution moves to Celery workers in Phase 11.
+## 2.7 Evidence and root-cause hypotheses (implemented — Phase 10)
+
+`app/analysis/hypotheses.py` is pure and deterministic: it turns the
+classification result, comparison plans and failed-step metadata into evidence
+drafts and ranked hypotheses. No LLM is used.
+
+- **Evidence types/sources:** redacted log excerpts from classification
+  evidence (`log`; `error_message`/`stack_trace`; job id, line number), metadata
+  conclusions (`metadata`; timeout/startup failure/cancellation), failed steps
+  (`metadata`; `failed_step`; job + step ids; relevance 0.5) and comparison
+  duration anomalies (`comparison`; `duration_anomaly`; relevance 0.6).
+- **Data minimisation:** messages come from already-redacted stored logs and
+  parser excerpts (parser caps excerpts at 300 chars), are stripped of control
+  characters and capped at 500 chars. Storage keys and raw log bodies are never
+  stored in evidence. Hypothesis descriptions/recommendations use fixed
+  templates + classifier explanations and never echo log excerpts.
+- **Bounds/ordering:** 25 evidence items per classification, 20 failed-step
+  items, 100 evidence items total, 5 hypotheses; duplicates merged by key with
+  highest relevance; deterministic ordering.
+- **Links:** `hypothesis_evidence` rows currently use `supports` only, grouping
+  evidence by category; failed-step links are restricted to the same job;
+  duration-anomaly links only to timeout/resource-exhaustion hypotheses; the
+  `unknown` hypothesis links all evidence. `contradicts` is supported by the
+  schema for future rules.
+- **Persistence:** `app/services/investigations.py` writes `evidence_items`,
+  `root_cause_hypotheses` and `hypothesis_evidence` in the investigation
+  transaction; forced reclassification deletes and replaces them. `workflow_log_id`
+  is stored on log evidence for traceability and not exposed in API responses.
+- **API:** report responses include `evidence` and `hypotheses` with tenant
+  scoping and viewer/developer RBAC; no migration required.
+- **Tests:** `tests/unit/test_hypotheses.py` (evidence mapping, links, bounds,
+  sanitisation, determinism, honest unknown) and
+  `tests/integration/test_evidence_api.py` (persistence/response, id wiring,
+  forced replacement, metadata-only cases, expired log, tenant isolation).
+- **LLM:** no LLM adapter is implemented; the engine works fully without one.
+  Any future adapter must be opt-in, receive only persisted redacted evidence,
+  have no tools, and must never override deterministic outputs.
+
+Investigation execution is synchronous until Celery workers arrive in Phase 11.
 
 ## 3. Transport and HTTP hardening (implemented)
 
@@ -484,7 +521,7 @@ execution moves to Celery workers in Phase 11.
 |---|---|---|
 | CSRF | Per-session CSRF token for browser mutations | 12 |
 | Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 11/15 |
-| Logs | Safe frontend text rendering, evidence/hypothesis persistence, worker task limits, scheduled retention | 10/11/12 |
+| Logs | Safe frontend text rendering (including evidence excerpts), worker task limits, scheduled retention, evidence retention review | 11/12/15 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
 | CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Dependabot, pinned Actions | 18 |

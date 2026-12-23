@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.6
-- **Date:** 2026-12-22
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 9
-  and the planned Phase 10-17 architecture.
+- **Version:** 1.7
+- **Date:** 2026-12-23
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 10
+  and the planned Phase 11-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,11 +11,11 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 9)
+### Implemented today (through Phase 10)
 
 ```
 Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
-                               │                        └─ log metadata + reports/classifications/comparisons
+                               │                        └─ log metadata + reports/classifications/comparisons/evidence/hypotheses
                                ├── /health, /health/ready
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
                                ├── /api/v1/organizations/*, /api/v1/repositories/*
@@ -27,7 +27,7 @@ Developer ──HTTPS/HTTP──> FastAPI (uvicorn) ──TCP 5432──> Postgr
                                         └──HTTPS──> GitHub REST API (App JWT / installation token)
                                                          └─ job logs ─> redact ─> log storage (local/S3)
                                                                           └─ deterministic parser ─> signals
-                                                                          └─ deterministic classifier + historical comparison ─> report
+                                                                          └─ deterministic classifier + comparison + evidence/hypotheses ─> report
 GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 ```
 
@@ -38,18 +38,22 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
   bounded job log retrieval with redaction before storage; deterministic log
   parsing into bounded, line-anchored signals; deterministic failure
   classification persisted in investigation reports/classifications; bounded
-  deterministic historical comparison persisted in `historical_comparisons`.
+  deterministic historical comparison persisted in `historical_comparisons`;
+  bounded redacted evidence and deterministic root-cause hypotheses persisted in
+  `evidence_items`/`root_cause_hypotheses`/`hypothesis_evidence`.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
   (`docker-compose.yml`). Log bodies live in local filesystem storage
   (development) or S3-compatible object storage; PostgreSQL holds metadata,
-  server-generated storage keys, reports, classifications and comparisons only.
+  server-generated storage keys, reports, classifications, comparisons,
+  bounded redacted evidence excerpts and hypotheses only.
 - Configuration comes from environment variables / `.env`
   (`backend/app/core/config.py`); secrets use `SecretStr`.
 - Tests: `backend/tests/`.
 
 ### Planned (not built)
 
-- Evidence graph and root-cause hypotheses, optional LLM adapter (Phase 10).
+- Optional LLM explanation adapter (evidence-bounded, no tools, must not
+  override deterministic analysis).
 - Celery + Redis workers (Phase 11); investigation enqueue on webhook events and
   scheduled log retention.
 - React frontend (Phase 12).
@@ -222,7 +226,11 @@ Planned / Accepted.
   excerpts (`tests/unit/test_log_parser.py`); Phase 8 classifier explanations
   contain only counts/kinds/line numbers and never echo excerpts
   (`tests/unit/test_classification.py::test_explanations_do_not_echo_untrusted_excerpts`).
-  Frontend rendering remains pending (Phase 12).
+  Phase 10 evidence messages are built from redacted stored-log excerpts,
+  stripped of control characters and capped at 500 chars
+  (`tests/unit/test_hypotheses.py::test_evidence_messages_are_bounded_and_control_characters_removed`),
+  and hypothesis descriptions never echo excerpts. Frontend rendering remains
+  pending (Phase 12).
 
 ### T07 — No audit trail for investigations (Repudiation) — Medium
 
@@ -234,12 +242,13 @@ Planned / Accepted.
   actor + correlation ID; `engine_version` stored per investigation.
 - **Verification test:** state transitions produce events; events cannot be
   updated through the API.
-- **Status:** **Partial — Phase 8-9.** `investigation_jobs`,
-  `investigation_reports`, `failure_classifications` and
-  `historical_comparisons` exist, forced reclassification increments the job
-  attempt, and `engine_version` is stored per report; structured logs exist
-  (`backend/app/core/logging.py`). There is still no append-only
-  `investigation_events` table or actor attribution for who
+- **Status:** **Partial — Phase 8-10.** `investigation_jobs`,
+  `investigation_reports`, `failure_classifications`,
+  `historical_comparisons`, `evidence_items`, `root_cause_hypotheses` and
+  `hypothesis_evidence` exist, forced reclassification increments the job
+  attempt and replaces child rows, and `engine_version` is stored per report;
+  structured logs exist (`backend/app/core/logging.py`). There is still no
+  append-only `investigation_events` table or actor attribution for who
   triggered/reclassified an investigation (audit log table exists but is not
   written by these routes).
 
@@ -273,16 +282,17 @@ Planned / Accepted.
   tests with two tenants.
 - **Verification test:** `tests/security/test_tenant_isolation.py` (planned)
   asserts 404 for every cross-tenant object type.
-- **Status:** **Implemented for the current API surface — Phases 3/6/8/9.**
+- **Status:** **Implemented for the current API surface — Phases 3/6/8/9/10.**
   Tested for organization, member and repository endpoints
   (`test_authorization.py`), run/job/log endpoints (`tests/integration/
   test_workflows_api.py`), investigation report endpoints
   (`tests/integration/test_investigations_api.py`: cross-tenant run ids return
-  `404` for GET and POST) and historical comparison baseline selection
+  `404` for GET and POST), historical comparison baseline selection
   (`tests/integration/test_comparisons_api.py`: baselines are restricted to the
-  same repository and never pick another tenant's runs). Every future
-  repository-scoped route must keep using `require_repository_role` +
-  repository-scoped lookups.
+  same repository and never pick another tenant's runs) and persisted
+  evidence/hypotheses (`tests/integration/test_evidence_api.py`: viewer read vs
+  cross-tenant `404`). Every future repository-scoped route must keep using
+  `require_repository_role` + repository-scoped lookups.
 
 ### T10 — Secrets embedded in CI logs (Information disclosure) — High
 
@@ -307,7 +317,10 @@ Planned / Accepted.
   records the ruleset version. Tests: `tests/unit/test_redaction.py` (10 token
   shapes, private key blocks, assignments/headers/URLs, idempotence) and
   `tests/integration/test_workflows_api.py` (stored file and API response are
-  redacted). **Limitation:** detection is pattern-based and best-effort; it can
+  redacted). Phase 10 evidence excerpts are taken only from redacted stored
+  logs, bounded to 500 chars and stored in PostgreSQL; storage keys and raw log
+  bodies are never stored in evidence.
+  **Limitation:** detection is pattern-based and best-effort; it can
   miss bespoke secret formats or encoded values. Logs are never sent to an LLM
   without redaction, and the deterministic engine is authoritative.
 
@@ -396,8 +409,11 @@ Planned / Accepted.
   baseline types x 50 jobs x 20 baseline logs, parses only stored redacted logs
   and records expiry/unreadable/truncation/caps as limitations
   (`tests/unit/test_comparison.py`,
-  `tests/integration/test_comparisons_api.py`). Per-task time limits and queue
-  bounds arrive with Celery in Phase 11.
+  `tests/integration/test_comparisons_api.py`). Phase 10 evidence/hypotheses
+  caps output at 25 items per classification, 20 failed steps, 100 evidence
+  items and 5 hypotheses, with 500-char control-stripped messages and no raw
+  log scanning in the builder (`tests/unit/test_hypotheses.py`). Per-task time
+  limits and queue bounds arrive with Celery in Phase 11.
 
 ### T14 — Archive bomb / zip slip (Denial of service / path traversal) — High
 
@@ -482,16 +498,20 @@ Planned / Accepted.
   feature works with no LLM configured.
 - **Verification test:** injection fixtures cannot alter category/confidence;
   output validated against schema; no tool calls available.
-- **Status:** **Partial — Phase 7-9 (deterministic parser/classifier/comparison
-  treat logs as data); LLM adapter not built.** `app/parsing/logs.py` only
-  pattern-matches bounded lines and returns structured signals/excerpts;
-  `app/analysis/classification.py` maps those signals and metadata to
-  categories/confidence with fixed rules; `app/analysis/comparison.py` compares
-  counts, job/step names, durations and signal kinds only (no log text in
-  summaries/details). None of them executes anything or has a model/tools;
-  `##[add-mask]` payloads are discarded and explanations never echo excerpts.
-  The optional LLM adapter remains **Planned** (Phase 10+) and must receive only
-  redacted evidence, have no tools, and never override deterministic analysis.
+- **Status:** **Partial — Phase 7-10 (deterministic parser/classifier/comparison/
+  evidence/hypotheses treat logs as data); LLM adapter not built.**
+  `app/parsing/logs.py` only pattern-matches bounded lines and returns
+  structured signals/excerpts; `app/analysis/classification.py` maps those
+  signals and metadata to categories/confidence with fixed rules;
+  `app/analysis/comparison.py` compares counts, job/step names, durations and
+  signal kinds only (no log text in summaries/details);
+  `app/analysis/hypotheses.py` templates descriptions and next steps without
+  echoing excerpts, while evidence messages contain only bounded redacted
+  excerpts from stored logs. None of them executes anything or has a
+  model/tools; `##[add-mask]` payloads are discarded. The optional LLM adapter
+  remains **Planned** and must receive only redacted persisted evidence, have
+  no tools, and never override deterministic analysis; the engine works fully
+  with no LLM configured.
 
 ### T20 — Malicious agent skill (Supply chain, process) — Medium
 
@@ -548,7 +568,9 @@ Planned / Accepted.
 | Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
 | No TLS to PostgreSQL locally | Loopback only | Phase 17 |
 | Secret detection is pattern-based | Misses bespoke/encoded secrets; documented in T10 | Revisit with ruleset version bumps |
-| No audit trail for investigations | Investigation rows exist (reports/classifications/comparisons) but no actor events/audit log writes; forced reclassification is not attributable | Phase 11/15 |
+| No audit trail for investigations | Investigation rows exist (reports/classifications/comparisons/evidence/hypotheses) but no actor events/audit log writes; forced reclassification is not attributable | Phase 11/15 |
+| Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped redacted excerpts inherit log sensitivity; retention follows report/run lifecycle | Phase 12/15 |
+| Optional LLM explanation adapter not built | Deterministic engine fully covers diagnosis/evidence/hypotheses; no LLM dependency or credential handling exists | Opt-in future |
 | Historical comparison reads baseline logs synchronously | Bounded (3 baselines x 50 jobs x 20 logs) but holds a DB connection during the request | Phase 11 |
 | `pytest` Starlette/httpx deprecation warning | Test tooling only, no runtime impact | Upstream `httpx2` support |
 
@@ -556,23 +578,23 @@ Planned / Accepted.
 
 | ID | Threat | Severity | Status | Target phase |
 |---|---|---|---|---|
-| T09 | Cross-tenant IDOR | Critical | **Implemented** (current endpoints) | 3/5/6/8/9 |
+| T09 | Cross-tenant IDOR | Critical | **Implemented** (current endpoints) | 3/5/6/8/9/10 |
 | T01 | Forged webhook | High | **Implemented** | 5 |
 | T02 | Login CSRF | High | **Implemented** | 3 |
 | T03 | Session theft | High | **Implemented** | 3 |
 | T22 | Installation hijacking | High | **Implemented** | 4 |
 | T21 | CSRF on cookie mutations | Medium | Partial (SameSite=Lax) | 12 |
 | T08 | Secret leakage via logs/errors | High | **Implemented** | 1 |
-| T10 | Secrets in CI logs | High | **Implemented** (pattern-based) | 6 |
+| T10 | Secrets in CI logs | High | **Implemented** (pattern-based) | 6/10 |
 | T11 | Token exposed to browser | High | **Implemented** | 4 |
-| T13 | Unbounded log processing | High | Partial (ingestion + parser + comparison bounds) | 6/11 |
+| T13 | Unbounded log processing | High | Partial (ingestion + parser + comparison + evidence bounds) | 6/10/11 |
 | T14 | Archive bomb / zip slip | High | Mitigated by design (no archives) | 6 |
 | T17 | Supply-chain compromise | High | Partial | 2/10 |
-| T19 | Prompt injection | High | Partial (deterministic parser/classifier/comparison; no LLM yet) | 10 |
+| T19 | Prompt injection | High | Partial (deterministic parser/classifier/comparison/hypotheses; no LLM yet) | 10 |
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
-| T06 | Log/terminal injection | Medium | Partial (backend strip; frontend pending) | 6/8 |
-| T07 | Missing audit trail | Medium | Partial | 3/7 |
+| T06 | Log/terminal injection | Medium | Partial (backend strip + bounded evidence; frontend pending) | 6/8/10/12 |
+| T07 | Missing audit trail | Medium | Partial | 3/7/10 |
 | T15 | Unauthenticated DoS | Medium | Partial (body cap, webhook HMAC) | 11/15 |
 | T16 | SQL injection | Medium | Implemented by construction | - |
 | T18 | Container privilege | Medium | Planned | 11 |

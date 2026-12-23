@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -236,8 +237,8 @@ def test_investigation_includes_previous_success_failure_and_same_branch_compari
     assert "same-branch successful run #9001" in same_branch["summary"]
     assert same_branch["details"]["baseline"]["head_branch"] == "main"
 
-    assert "test_one" not in response.text
-    assert "operation timed out" not in response.text
+    assert "test_one" not in json.dumps(body["comparisons"])
+    assert "operation timed out" not in json.dumps(body["comparisons"])
     assert "storage_key" not in response.text
 
     fetched = api_client.get(_investigation_url(world))

@@ -23,7 +23,14 @@ from app.core.exceptions import NotFoundError
 from app.models.enums import ComparisonType, OrganizationRole
 from app.repositories import investigations as investigation_repo
 from app.repositories import workflows as workflow_repo
-from app.schemas.investigations import InvestigationReportOut
+from app.schemas.investigations import (
+    EvidenceItemOut,
+    FailureClassificationOut,
+    HistoricalComparisonOut,
+    HypothesisEvidenceOut,
+    InvestigationReportOut,
+    RootCauseHypothesisOut,
+)
 from app.services.investigations import classify_run
 
 router = APIRouter(prefix="/repositories", tags=["investigations"])
@@ -42,18 +49,73 @@ _COMPARISON_ORDER = {
 }
 
 
+def _hypothesis_out(hypothesis) -> RootCauseHypothesisOut:
+    links = sorted(
+        (
+            HypothesisEvidenceOut(
+                evidence_id=link.evidence_id,
+                relationship=link.link_type,
+            )
+            for link in hypothesis.evidence_links
+        ),
+        key=lambda item: str(item.evidence_id),
+    )
+    return RootCauseHypothesisOut(
+        id=hypothesis.id,
+        rank=hypothesis.rank,
+        category=hypothesis.category,
+        description=hypothesis.description,
+        confidence=float(hypothesis.confidence),
+        uncertainty_note=hypothesis.uncertainty_note,
+        recommended_next_step=hypothesis.recommended_next_step,
+        created_at=hypothesis.created_at,
+        evidence=links,
+    )
+
+
 def _report_out(report) -> InvestigationReportOut:
-    output = InvestigationReportOut.model_validate(report)
-    output.classifications.sort(
+    classifications = [
+        FailureClassificationOut.model_validate(item) for item in report.classifications
+    ]
+    classifications.sort(
         key=lambda item: (not item.is_primary, -item.confidence, item.category.value)
     )
-    output.comparisons.sort(
+    comparisons = [HistoricalComparisonOut.model_validate(item) for item in report.comparisons]
+    comparisons.sort(
         key=lambda item: (
             _COMPARISON_ORDER.get(item.comparison_type, 99),
             str(item.baseline_workflow_run_id or ""),
         )
     )
-    return output
+    evidence = [EvidenceItemOut.model_validate(item) for item in report.evidence]
+    evidence.sort(
+        key=lambda item: (
+            -item.relevance,
+            item.source_type.value,
+            str(item.workflow_job_id or ""),
+            item.line_start if item.line_start is not None else -1,
+            item.evidence_type.value,
+            item.message,
+        )
+    )
+    hypotheses = [_hypothesis_out(item) for item in report.hypotheses]
+    hypotheses.sort(key=lambda item: item.rank)
+    return InvestigationReportOut(
+        id=report.id,
+        investigation_job_id=report.investigation_job_id,
+        workflow_run_id=report.workflow_run_id,
+        summary=report.summary,
+        primary_category=report.primary_category,
+        overall_confidence=(
+            float(report.overall_confidence) if report.overall_confidence is not None else None
+        ),
+        engine_version=report.engine_version,
+        generated_at=report.generated_at,
+        classifications=classifications,
+        comparisons=comparisons,
+        evidence=evidence,
+        hypotheses=hypotheses,
+    )
 
 
 @router.post(

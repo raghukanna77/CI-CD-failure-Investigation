@@ -16,7 +16,7 @@ Last updated: 2026-12-22
 | 7 | Log normalization & parsing | **Complete** |
 | 8 | Failure classification | **Complete** |
 | 9 | Historical comparison | **Complete** |
-| 10 | Evidence & root-cause hypotheses | Not started |
+| 10 | Evidence & root-cause hypotheses | **Complete** |
 | 11 | Investigation orchestration (Celery/Redis) | Not started |
 | 12 | Frontend application | Not started |
 | 13 | API design & documentation | Not started |
@@ -667,6 +667,101 @@ uvx bandit -r app                    -> 0 issues, 0 files skipped
 - No log-similarity scoring beyond failure signal-kind deltas; comparisons are
   metadata/signal based and deterministic.
 
+## Phase 10 - evidence and root-cause hypotheses (complete)
+
+### Implemented
+
+- `app/analysis/hypotheses.py` (pure, deterministic, no LLM):
+  - `build_investigation_narrative(result, comparisons=..., failed_steps=...,
+    limitations=...) -> InvestigationNarrative` produces bounded
+    `EvidenceDraft`s and ranked `HypothesisDraft`s with explicit
+    `(evidence_key, relationship)` links.
+  - Evidence sources/types: redacted log excerpts from classification evidence
+    (`log` / `error_message` or `stack_trace`, with line numbers and job id),
+    metadata conclusions (`metadata` / `other` for timeout, startup failure,
+    cancellation), failed workflow steps (`metadata` / `failed_step` with job
+    and step ids, relevance 0.5) and duration anomalies from comparisons
+    (`comparison` / `duration_anomaly`, relevance 0.6).
+  - Evidence messages are stripped of control characters and capped at 500
+    chars; duplicates are merged (highest relevance wins) and ordering is
+    deterministic by relevance/source/job/line/type/message.
+  - Bounds: at most 25 evidence items per classification, 20 failed-step items,
+    100 evidence items per report, 5 hypotheses (mirrors classifier cap).
+  - Hypotheses mirror the ranked classifications: deterministic category
+    template + classifier explanation, confidence, category-specific
+    recommended next step, and uncertainty note built from classification/
+    investigation limitations (missing logs, expired logs, truncation, signal
+    caps) plus low/moderate confidence wording.
+  - The `unknown` hypothesis is explicit ("No deterministic root cause could
+    be established...") with a collect-logs next step and never invents a
+    cause. Descriptions/recommendations never echo log excerpts; excerpts live
+    only in evidence messages, which come from already-redacted stored logs.
+  - Links: each hypothesis supports its own classification evidence; non-primary
+    categories never link unrelated log evidence; failed steps link only to
+    hypotheses whose evidence references the same job; comparison duration
+    anomalies link only to timeout/resource-exhaustion hypotheses; the
+    `unknown` hypothesis links all evidence. Current deterministic rules emit
+    `supports` links only (schema supports `contradicts` for future rules).
+- `app/services/investigations.py`:
+  - Observation collection now also records job/log id refs, step id refs and
+    failed steps (via new `list_jobs_for_run_with_details`), while keeping the
+    Phase 8 observation/classification behaviour.
+  - `classify_run` builds and persists `evidence_items`,
+    `root_cause_hypotheses` and `hypothesis_evidence` in the same transaction
+    as classifications/comparisons. Forced reclassification deletes and
+    replaces evidence, hypotheses and links (no stale rows).
+  - `workflow_log_id` is stored on log evidence for traceability but is not
+    exposed by the API; storage keys are never stored in evidence.
+- API/schemas: `GET/POST /repositories/{id}/runs/{run_id}/investigation` now
+  returns `evidence` (ordered) and `hypotheses` (rank order, with
+  `evidence: [{evidence_id, relationship}]`); no new endpoints or migration
+  needed (tables existed from Phase 2). Tenant scoping and viewer/developer
+  RBAC unchanged.
+- Optional LLM explanation adapter is **not implemented**; the deterministic
+  engine is fully functional without it. Any future adapter may only explain
+  persisted evidence (redacted, bounded, no tools) and must not alter
+  categories/hypotheses/evidence.
+
+### Tests
+
+- `tests/unit/test_hypotheses.py` (14): log/metadata/stack-trace evidence
+  mapping, hypothesis templates/next steps/uncertainty notes, honest unknown
+  and missing-log cases, metadata timeout/cancelled cases, failed-step
+  evidence/links, unknown linking all evidence, duration-anomaly evidence and
+  category-targeted links, no-anomaly case, control-char stripping and 500-char
+  cap, caps for evidence/failed steps/hypotheses, deterministic equality.
+- `tests/integration/test_evidence_api.py` (6): persistence/response of log and
+  failed-step evidence with job/step/log id wiring and no storage-key/log-id
+  exposure, viewer read vs cross-tenant `404`, forced reclassification replacing
+  evidence/hypotheses identifiers and rows, timeout metadata without logs,
+  unknown report with metadata link, expired-log skip, startup-failure
+  metadata hypothesis.
+- Adjusted Phase 8/9 tests: classification explanation/description still never
+  echo excerpts, while evidence messages now intentionally expose redacted
+  excerpts; comparison output assertions still prove comparisons contain no log
+  text.
+- Full suite: **388 passed** with `TEST_DATABASE_URL` set.
+
+### Verification
+
+```text
+uv run ruff format --check app tests -> 114 files already formatted
+uv run ruff check app tests          -> All checks passed!
+uv run mypy app                      -> Success: no issues found in 79 source files
+uv run pytest                        -> 388 passed (real PostgreSQL test DB)
+uv run --with pip-audit pip-audit    -> No known vulnerabilities found
+uvx bandit -r app                    -> 0 issues, 0 files skipped
+```
+
+### Not done in Phase 10 (tracked)
+
+- No optional LLM explanation adapter; deterministic reports are complete
+  without one. Any future adapter must stay opt-in and evidence-bounded.
+- Evidence excerpts are persisted in PostgreSQL as bounded redacted text; they
+  inherit log sensitivity and retention is tied to report/run lifecycle.
+- Investigation execution remains synchronous; Celery/Redis workers and
+  webhook-triggered enqueueing arrive in Phase 11.
+
 ## Security integration
 
 ### Threat model
@@ -676,15 +771,18 @@ Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T08 (secret
 leakage via logs/errors), T09 (tenant isolation across org/member/repo/run/job/
 log/investigation endpoints), T10 (pattern-based log secret redaction before
-storage), T11 (tokens never exposed), T12 (health payload disclosure), T16 (SQL
-injection by construction), T22 (installation hijacking); T06 partial (backend
-ANSI/control stripping; frontend rendering pending); T07 partial (investigation
-rows/engine version exist; no audit events/actor attribution); T13 partial
-(ingestion size/line/fan-out caps, bounded parser, classifier and comparison
-baseline bounds; worker limits pending); T14 mitigated by design (no archive
-extraction; local storage path guards); T15 partial (body caps + webhook HMAC;
-rate limiting planned Phase 11/15); T19 partial (deterministic parser/
-classifier/comparison treat log text as data; LLM adapter not built).
+storage; evidence messages use redacted bounded excerpts), T11 (tokens never
+exposed), T12 (health payload disclosure), T16 (SQL injection by construction),
+T22 (installation hijacking); T06 partial (backend ANSI/control stripping and
+bounded evidence messages; frontend rendering pending); T07 partial
+(investigation rows/engine version/evidence/hypotheses exist; no audit
+events/actor attribution); T13 partial (ingestion size/line/fan-out caps,
+bounded parser, classifier, comparison baseline bounds and evidence caps;
+worker limits pending); T14 mitigated by design (no archive extraction; local
+storage path guards); T15 partial (body caps + webhook HMAC; rate limiting
+planned Phase 11/15); T19 partial (deterministic parser/classifier/comparison/
+evidence/hypotheses treat log text as data; hypothesis descriptions never echo
+excerpts; LLM adapter not built).
 
 ### Baseline scans
 
@@ -722,10 +820,11 @@ results: 0
 | S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
 | Expired-log purge not scheduled | Service function exists; no worker yet | Phase 11 |
 | Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
-| Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request | Phase 10 (evidence persistence) |
-| Investigation evidence/hypotheses not persisted | Classifications persisted; evidence objects in memory only | Phase 10 |
+| Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request; evidence excerpts are persisted from parsed signals | Continuous, documented |
+| Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped, redacted log excerpts inherit log sensitivity; never storage keys or raw log bodies | Phase 12/15 (retention/redaction review) |
+| Optional LLM explanation adapter not built | Deterministic engine is fully functional; no LLM dependency/credential needed | Opt-in future |
 | Historical comparison parses baseline logs synchronously | Bounded to 3 baselines x 50 jobs x 20 logs; request holds DB connection | Phase 11 (Celery) |
-| Investigation execution is synchronous | Request holds DB connection during classification/comparison; bounded by log caps | Phase 11 (Celery) |
+| Investigation execution is synchronous | Request holds DB connection during classification/comparison/evidence; bounded by log caps | Phase 11 (Celery) |
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
 
 ## Outstanding decisions
@@ -743,26 +842,26 @@ results: 0
 
 ## Next implementation task
 
-**Phase 10 - Evidence and root-cause hypotheses**:
+**Phase 11 - Investigation orchestration (Celery + Redis)**:
 
-1. Persist `evidence_items` for each investigation report from classification
-   evidence anchors and parsed signals: bounded, redacted excerpts with job id,
-   job name, log line numbers, signal kind, source (`log`, `metadata`,
-   `comparison`) and stable ordering; never store unredacted content or storage
-   keys.
-2. Generate deterministic `root_cause_hypotheses` from the primary/secondary
-   classifications and comparison deltas with confidence, rationale and linked
-   evidence rows (`hypothesis_evidence`); keep `unknown` honest with no invented
-   root cause.
-3. Optionally add an LLM explanation adapter that only explains extracted
-   evidence (redacted, bounded, no tools, no ability to override deterministic
-   category/hypotheses) and is disabled by default; deterministic engine must
-   work fully without it.
-4. Expose evidence/hypotheses in the investigation report response with tenant
-   scoping and RBAC; ensure forced reclassification replaces evidence/hypothesis
-   rows atomically.
-5. Tests: evidence anchoring/ordering/bounds/redaction, hypothesis rules and
-   unknown case, hypothesis-evidence links, forced rerun replacement, API
-   auth/RBAC/tenant isolation and no secret/excerpt leakage in explanations.
-6. Update threat model (T06/T07/T19), security architecture, progress docs and
-   changelog.
+1. Add Redis broker/result backend configuration (`REDIS_URL`, production
+   validation, Docker Compose Redis service bound to loopback) with Celery app,
+   task routing and worker/beat entrypoints; keep FastAPI process free of
+   blocking investigation work.
+2. Move investigation execution into idempotent Celery tasks (`investigate_run`)
+   with DB-backed status transitions (`pending`/`queued`/`running`/`completed`/
+   `failed`/`cancelled`), `task_id`, bounded retries (`max_attempts`), per-task
+   time limits, and safe error codes/messages (no secrets).
+3. Enqueue investigations from webhook `workflow_run`/`workflow_job` events for
+   `monitoring_enabled` repositories only; keep the synchronous POST endpoint
+   either as bounded inline fallback or enqueue-and-return status (decide and
+   document API contract); add task status endpoint if needed.
+4. Schedule periodic jobs: purge expired logs and reconciliation/retry of stuck
+   investigation jobs; ensure Redis is used only for queueing and PostgreSQL
+   remains the source of truth.
+5. Tests: Celery eager-mode/task tests with fake broker, idempotent duplicate
+   delivery/enqueue, retry/failure transitions, monitoring filter, webhook
+   enqueue, scheduled purge, API status/RBAC/tenant scoping and Redis-optional
+   test setup (no external Redis required for unit tests if possible).
+6. Update Docker Compose, `.env.example`, threat model (T07/T13/T15/T18),
+   security architecture, progress docs and changelog.

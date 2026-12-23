@@ -85,11 +85,21 @@ versioning follows [Semantic Versioning](https://semver.org/).
   or storage keys. Comparisons are persisted in `historical_comparisons` inside
   the investigation transaction and returned in the report response; forced
   reclassification replaces them.
-- Unit and integration tests (368 passing with a real test database),
+- Evidence and root-cause hypotheses (`app/analysis/hypotheses.py`):
+  deterministic, bounded evidence drafts from redacted log excerpts, metadata
+  conclusions, failed workflow steps and comparison duration anomalies;
+  ranked hypotheses matched to classifications with uncertainty notes,
+  recommended next steps and `hypothesis_evidence` links. Persisted in
+  `evidence_items`/`root_cause_hypotheses`/`hypothesis_evidence` in the
+  investigation transaction (replaced on forced reclassification) and returned
+  by the investigation endpoint. No LLM is used; `unknown` stays honest and
+  hypothesis descriptions never echo excerpts.
+- Unit and integration tests (388 passing with a real test database),
   including schema constraint, cascade, tenant-isolation, auth, RBAC,
   GitHub App, webhook signature/ingestion, HTTP client, crypto, redaction,
-  log storage, log parser, failure classifier, historical comparison, workflow
-  API, investigation API, comparison API and OpenAPI secret-schema tests.
+  log storage, log parser, failure classifier, historical comparison,
+  evidence/hypotheses, workflow API, investigation API, comparison API,
+  evidence API and OpenAPI secret-schema tests.
 - Docker Compose PostgreSQL 16 service bound to loopback.
 - Reviewed agent skills installed (`.agents/skills/`, `skills-lock.json`).
 - Architecture overview, database design, ADRs, threat model and skill
@@ -118,19 +128,23 @@ versioning follows [Semantic Versioning](https://semver.org/).
   stored log reads return `410` after expiry. Secret detection is
   pattern-based and documented as best-effort.
 - Deterministic classification treats log text as data only (no execution, no
-  LLM); explanations never echo log excerpts; report responses contain no
-  storage keys or raw log content.
+  LLM); explanations, hypothesis descriptions and next steps never echo log
+  excerpts; evidence messages are control-stripped, bounded (<=500 chars)
+  redacted excerpts from stored logs or deterministic metadata; report
+  responses contain no storage keys or raw log content.
 - **Open:** CSRF token for browser mutations, rate limiting, CI scanning and
   container images; tracked in `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 
-- No evidence/hypothesis persistence, workers or frontend yet.
-- Parsed log signals are computed on demand; evidence excerpts are not yet
-  persisted in `evidence_items` (Phase 10).
-- Historical comparison and classification run synchronously on the request
-  until Celery workers arrive in Phase 11; baseline comparison is bounded to
-  metadata and signal-kind deltas (no semantic log similarity).
+- No background workers or frontend yet.
+- Parsed log signals are computed on demand; bounded redacted evidence
+  excerpts are persisted in `evidence_items` and share the report/run
+  lifecycle.
+- Historical comparison, classification and evidence/hypothesis generation run
+  synchronously on the request until Celery workers arrive in Phase 11;
+  baseline comparison is bounded to metadata and signal-kind deltas (no
+  semantic log similarity).
 - Webhook processing is synchronous and does not enqueue investigations until
   Celery/Redis arrive in Phase 11.
 - S3 storage is verified with a fake client only; live object-storage testing

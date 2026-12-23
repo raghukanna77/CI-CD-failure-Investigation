@@ -11,7 +11,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.models.investigation import InvestigationJob, InvestigationReport
+from app.models.investigation import InvestigationJob, InvestigationReport, RootCauseHypothesis
 
 
 def get_job_for_run(session: Session, run_id: uuid.UUID) -> InvestigationJob | None:
@@ -27,6 +27,10 @@ def get_report_for_run(session: Session, run_id: uuid.UUID) -> InvestigationRepo
         .options(
             selectinload(InvestigationReport.classifications),
             selectinload(InvestigationReport.comparisons),
+            selectinload(InvestigationReport.evidence),
+            selectinload(InvestigationReport.hypotheses).selectinload(
+                RootCauseHypothesis.evidence_links
+            ),
         )
         .execution_options(populate_existing=True)
     )

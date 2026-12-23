@@ -5,12 +5,13 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-9 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-10 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
-> failure classification and historical comparison are implemented and tested.
-> Evidence/hypotheses, background workers, the frontend and deployment are not
-> implemented yet. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> failure classification, historical comparison, evidence and root-cause
+> hypotheses are implemented and tested. Background workers, the frontend and
+> deployment are not implemented yet. See
+> [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -137,7 +138,7 @@ and comments in [.env.example](.env.example) and
 | `POST` | `/api/v1/repositories/{id}/runs/{run_id}/logs` | Fetch failed-job logs for a run |
 | `GET/POST` | `/api/v1/repositories/{id}/jobs/{job_id}/log` | Read redacted log / fetch from GitHub |
 | `GET` | `/api/v1/repositories/{id}/jobs/{job_id}/log/analysis` | Deterministic parsed log signals |
-| `GET/POST` | `/api/v1/repositories/{id}/runs/{run_id}/investigation` | Read / trigger deterministic classification and historical comparison |
+| `GET/POST` | `/api/v1/repositories/{id}/runs/{run_id}/investigation` | Read / trigger deterministic classification, comparison, evidence and hypotheses |
 | `POST` | `/api/v1/webhooks/github` | HMAC-verified GitHub webhook receiver |
 
 Errors use one envelope: `{"error": {"code": "...", "message": "...", "details": [...]}}`.

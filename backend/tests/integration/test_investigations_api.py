@@ -195,7 +195,11 @@ def test_classify_run_from_stored_log_returns_unit_test_classification(
     assert "line(s) 2" in classification["explanation"]
     assert "test_super_secret_name" not in classification["explanation"]
     assert "FAILED" not in classification["explanation"]
-    assert "test_super_secret_name" not in response.text
+    hypothesis = body["hypotheses"][0]
+    assert "test_super_secret_name" not in hypothesis["description"]
+    assert "FAILED" not in hypothesis["description"]
+    assert any("test_super_secret_name" in item["message"] for item in body["evidence"])
+    assert "storage_key" not in response.text
 
     with db_factory() as db:
         report = db.scalar(
