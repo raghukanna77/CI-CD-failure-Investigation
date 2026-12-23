@@ -29,12 +29,74 @@ from app.orchestration.dispatcher import build_task_dispatcher
 logger = logging.getLogger(__name__)
 
 DESCRIPTION = """
-Backend for **CI Failure Investigator**, a platform that diagnoses failed
-GitHub Actions runs with traceable evidence instead of guesswork.
+Backend API for **CI Failure Investigator**, a platform that diagnoses failed
+GitHub Actions runs with traceable, deterministic evidence instead of guesswork.
 
-Phase 1 exposes infrastructure endpoints only. Business endpoints are added
-under `/api/v1` in later phases.
+## Authentication and sessions
+
+Browsers sign in with a GitHub OAuth App. The callback creates a server-side
+session and sets an `HttpOnly`, `SameSite=Lax` session cookie (`cifi_session`),
+which is `Secure` in production. Browser clients never receive GitHub tokens.
+
+## CSRF for cookie-authenticated mutations
+
+After sign-in, browsers call `GET /api/v1/auth/csrf` and echo the returned
+`X-CSRF-Token` header on every `POST`, `PUT`, `PATCH` and `DELETE` request.
+The token is a per-session HMAC kept in memory by the frontend. Missing or
+mismatched tokens return `403` with error code `csrf_failed`. The GitHub
+webhook endpoint is exempt because it authenticates with HMAC-SHA256 over the
+raw request body.
+
+## Errors and limits
+
+Every error uses the envelope
+`{"error": {"code": "...", "message": "...", "details": [...]}}`; validation
+details never echo submitted values. Request bodies are capped by
+`MAX_REQUEST_BODY_BYTES`. Full endpoint reference, role matrix, examples and
+error codes live in `docs/api/README.md`; the generated schema is available at
+`/openapi.json` when docs are enabled.
 """
+
+OPENAPI_TAGS = [
+    {
+        "name": "auth",
+        "description": "GitHub OAuth login, server-side session lifecycle and CSRF token issuance.",
+    },
+    {
+        "name": "organizations",
+        "description": "Organisations, membership roles and organisation-scoped repositories.",
+    },
+    {
+        "name": "repositories",
+        "description": "Repository metadata and monitoring settings.",
+    },
+    {
+        "name": "github-app",
+        "description": "GitHub App installation linking, repository sync and unlinking.",
+    },
+    {
+        "name": "workflows",
+        "description": (
+            "Workflow runs, jobs, steps, redacted log retrieval/storage and deterministic "
+            "log signal analysis."
+        ),
+    },
+    {
+        "name": "investigations",
+        "description": (
+            "Deterministic failure classification, historical comparison, evidence, "
+            "hypotheses and durable queued investigation jobs."
+        ),
+    },
+    {
+        "name": "webhooks",
+        "description": "HMAC-verified GitHub App webhook ingestion.",
+    },
+    {
+        "name": "health",
+        "description": "Liveness and readiness probes mounted at the application root.",
+    },
+]
 
 
 @asynccontextmanager
@@ -70,6 +132,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title=settings.app_name,
         description=DESCRIPTION,
         version=settings.app_version,
+        openapi_tags=OPENAPI_TAGS,
         lifespan=lifespan,
         docs_url="/docs" if docs_enabled else None,
         redoc_url="/redoc" if docs_enabled else None,

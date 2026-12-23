@@ -53,6 +53,15 @@ def _reject_json_constant(value: str) -> NoReturn:
     "/github",
     status_code=202,
     summary="Receive GitHub App webhook events",
+    description=(
+        "Requires `X-Hub-Signature-256` (HMAC-SHA256 over the exact raw body), "
+        "`X-GitHub-Delivery` and `X-GitHub-Event`, with `Content-Type: "
+        "application/json`. Duplicate delivery IDs return `200` with "
+        "`status: duplicate`; new deliveries return `202` with status "
+        "`processed`, "
+        "`ignored` or `failed`. Fails closed with `503 webhook_not_configured` "
+        "when `GITHUB_WEBHOOK_SECRET` is unset."
+    ),
     openapi_extra={
         "requestBody": {
             "required": True,

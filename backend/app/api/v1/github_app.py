@@ -128,7 +128,15 @@ callback_router = APIRouter(prefix="/github", tags=["github-app"])
 
 @callback_router.get(
     "/install/callback",
+    status_code=status.HTTP_302_FOUND,
+    response_class=RedirectResponse,
     summary="Complete the GitHub App installation flow",
+    description=(
+        "Validates the single-use state bound to the user and organisation, "
+        "verifies via GitHub that the signed-in user can access the installation, "
+        "links it, syncs selected repositories and redirects to the frontend "
+        "GitHub integration page."
+    ),
 )
 def installation_callback(
     request: Request,

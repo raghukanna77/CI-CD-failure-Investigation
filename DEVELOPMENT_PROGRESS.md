@@ -1035,6 +1035,85 @@ frontend client tests with mocked `fetch`.
 - Frontend tests use a mocked `fetch` boundary; no live backend browser test
   beyond the curl/vite proxy smoke above.
 
+## Phase 13 - API documentation (complete)
+
+### Why / what / how
+
+- **Why a committed OpenAPI snapshot and a hand-written reference:** the live
+  `/openapi.json` is already the source of truth for request/response shapes,
+  but it does not explain session cookies, the CSRF header flow, role/tenant
+  rules, job lifecycle semantics or webhook HMAC requirements. The Markdown
+  reference (`docs/api/README.md`) covers those contracts, while the committed
+  snapshot (`docs/api/openapi.json`) makes schema changes reviewable in git.
+- **Drift prevention instead of documentation-by-hope:** a deterministic
+  exporter builds the schema with explicit test settings and placeholder values
+  (no database/credentials needed). Unit tests fail if the committed snapshot
+  differs from the live application schema, if any OpenAPI path is missing from
+  the reference, if operation IDs are duplicated or lack summaries/tags, or if
+  redirect endpoints stop documenting `302`.
+- **OpenAPI metadata in code:** API description (auth/CSRF/errors), tag
+  descriptions, redirect status codes for OAuth and GitHub App callbacks, and
+  descriptions for logout, webhook semantics and inline/queued investigations
+  live next to the routes so `/docs` and `/openapi.json` are clearer too.
+
+### Implemented
+
+- `docs/api/README.md`: authentication/session/CSRF flow with curl examples,
+  role and tenancy matrix, standard error envelope and code/status table,
+  limits/defaults, endpoint reference for health, auth, organisations, members,
+  repositories, GitHub App, workflow runs/jobs/logs, investigations and
+  webhooks, schema examples, durable job lifecycle, webhook response table, and
+  end-to-end examples.
+- `backend/scripts/export_openapi.py`: deterministic exporter (28 paths);
+  `docs/api/openapi.json` OpenAPI 3.1 snapshot committed.
+- `backend/app/main.py`: expanded API description and `OPENAPI_TAGS`.
+- Route metadata: documented `302` redirects for `/api/v1/auth/github/login`,
+  `/api/v1/auth/github/callback` and `/api/v1/github/install/callback`;
+  descriptions for logout, webhook signature/headers/idempotency/responses and
+  manual/queued investigation paths.
+- `backend/tests/unit/test_openapi_docs.py`: snapshot equality, every path
+  documented, unique operation IDs with summaries and expected tags, redirect
+  endpoints document `302` (not `200`), and required contract topics present.
+- README/CHANGELOG/architecture overview/API reference updates; README commands
+  for regenerating the snapshot and checking docs drift.
+- Corrected the README/API reference queue endpoint documentation to list only
+  the actual `force` query parameter (`retry_failed` is internal behavior, not a
+  request parameter).
+
+### Verification (actually run)
+
+```text
+backend (with .env sourced and TEST_DATABASE_URL -> cifi_test):
+  uv run pytest -o addopts="" -q       459 passed, 1 warning in 32.08s
+                                        (known Starlette httpx deprecation warning)
+  uv run pytest tests/unit/test_openapi_safety.py tests/unit/test_openapi_docs.py
+                                        8 passed
+  uv run ruff format --check app tests scripts   127 files already formatted
+  uv run ruff check app tests scripts   All checks passed!
+  uv run mypy app                       Success: no issues found in 87 source files
+  uv run alembic check                  No new upgrade operations detected.
+  uv run --with pip-audit pip-audit     No known vulnerabilities found
+  uvx bandit -q -r app                  clean
+
+frontend (unchanged, re-verified):
+  npm run typecheck                     clean
+  npm run lint                          clean
+  npm test                              3 files, 12 tests passed
+  npm run build                         succeeded (45 modules; JS 307.36 kB, CSS 14.85 kB)
+  npm audit --audit-level=high          found 0 vulnerabilities
+```
+
+### Not done in Phase 13 (tracked)
+
+- No live GitHub API execution of the curl examples (credentials unavailable);
+  examples reflect tested routes and schemas.
+- Hand-written JSON examples in the reference are not automatically validated
+  against Pydantic models; the OpenAPI snapshot and drift/path/tag tests guard
+  routes and schemas.
+- No separate docs site generator/build; Markdown + live Swagger/ReDoc.
+- Rate limiting (Phase 15), observability (Phase 16), deployment (Phase 17),
+  Playwright E2E (Phase 14) and CI (Phase 18) remain.
+
 ## Security integration
 
 ### Threat model
@@ -1107,7 +1186,7 @@ found 0 vulnerabilities
 | S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
 | Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
 | Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request; evidence excerpts are persisted from parsed signals | Continuous, documented |
-| Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped, redacted log excerpts inherit log sensitivity; never storage keys or raw log bodies | Phase 12/15 (retention/redaction review) |
+| Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped, redacted log excerpts inherit log sensitivity; never storage keys or raw log bodies | Phase 15 (retention/redaction review) |
 | Optional LLM explanation adapter not built | Deterministic engine is fully functional; no LLM dependency/credential needed | Opt-in future |
 | Historical comparison parses baseline logs within a worker attempt | Bounded to 3 baselines x 50 jobs x 20 logs; subject to task soft/hard time limits | Continuous, documented |
 | Inline synchronous investigate endpoint remains | Manual fallback for local development; production requires `ORCHESTRATION_BACKEND=celery` | Continuous, documented |
@@ -1116,6 +1195,8 @@ found 0 vulnerabilities
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
 | Frontend tests use mocked fetch; no browser E2E yet | Component/client tests cover key flows; Playwright E2E is scheduled next | Phase 14 |
 | Frontend served only by Vite dev/preview locally | Production static hosting with CSP/security headers belongs to deployment wiring | Phase 17 |
+| API reference JSON examples are hand-written | OpenAPI snapshot and schema/path drift tests guard routes; examples mirror tested responses but are not separately schema-validated | Continuous |
+| No live GitHub execution of every curl example | OAuth/App credentials unavailable locally; routes/schemas are covered by integration tests with fakes | Staging |
 
 ## Outstanding decisions
 
@@ -1138,13 +1219,16 @@ found 0 vulnerabilities
 
 ## Next implementation task
 
-**Phase 13 - API documentation**:
+**Phase 14 - Testing / Playwright E2E**:
 
-1. Produce comprehensive API reference documentation covering every endpoint,
-   parameters, request/response schemas, error envelope and status codes,
-   RBAC/tenant rules, pagination/limits, queue/status semantics and examples.
-2. Reuse the generated OpenAPI schema and document authentication, session
-   cookies, CSRF header requirements, webhook HMAC signature verification and
-   investigation report contracts.
-3. Add documentation verification (schema/response examples, OpenAPI snapshot
-   or docs build check) and update README/DEVELOPMENT_PROGRESS/CHANGELOG.
+1. Add Playwright browser E2E tests against a real running frontend + backend
+   (real PostgreSQL, test Redis as needed), covering unauthenticated redirect,
+   authenticated dashboard navigation, repository monitoring toggle with CSRF,
+   run list/detail and log viewing, queued investigation → report, role-gated
+   controls and safe rendering of hostile log/evidence text.
+2. Provide a deterministic test-auth/data setup strategy that does not require
+   live GitHub credentials (for example seeded sessions/repositories/fixtures
+   through test-only helpers, never production bypasses) and document it.
+3. Add Playwright config/scripts, screenshots/traces on failure, and wire the
+   suite into the quality gates/CI plan; update README, DEVELOPMENT_PROGRESS,
+   CHANGELOG and security docs with actual results and limitations.

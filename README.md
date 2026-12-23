@@ -5,16 +5,17 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-12 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-13 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
 > hypotheses, Celery/Redis investigation orchestration with durable jobs,
-> retries, recovery and scheduled log purge, and the React/TypeScript frontend
-> with CSRF protection are implemented and tested. API reference docs (Phase
-> 13), browser E2E tests (Phase 14), security hardening such as rate limiting
-> (Phase 15), observability (Phase 16) and deployment wiring (Phase 17) are not
-> implemented yet. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> retries, recovery and scheduled log purge, the React/TypeScript frontend with
+> CSRF protection, and the API reference with a committed OpenAPI snapshot are
+> implemented and tested. Browser E2E tests (Phase 14), security hardening such
+> as rate limiting (Phase 15), observability (Phase 16) and deployment wiring
+> (Phase 17) are not implemented yet. See
+> [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -61,7 +62,7 @@ ci-failure-investigator/
 │   │   └── test/           # Vitest setup, fixtures, fetch harness
 │   ├── .env.example
 │   └── vite.config.ts      # dev proxy /api and /health -> :8000
-├── docs/                   # architecture, database, security, ADRs
+├── docs/                   # architecture, database, API reference, security, ADRs
 ├── infrastructure/         # deployment assets (later phases)
 ├── docker-compose.yml      # local PostgreSQL + Redis
 └── .env.example
@@ -196,7 +197,7 @@ and comments in [.env.example](.env.example) and
 | `GET/POST` | `/api/v1/repositories/{id}/jobs/{job_id}/log` | Read redacted log / fetch from GitHub |
 | `GET` | `/api/v1/repositories/{id}/jobs/{job_id}/log/analysis` | Deterministic parsed log signals |
 | `GET/POST` | `/api/v1/repositories/{id}/runs/{run_id}/investigation` | Read / trigger deterministic classification, comparison, evidence and hypotheses (manual/inline path) |
-| `POST` | `/api/v1/repositories/{id}/runs/{run_id}/investigation/queue` | Enqueue a durable investigation job (`force`, `retry_failed`; developer) |
+| `POST` | `/api/v1/repositories/{id}/runs/{run_id}/investigation/queue` | Enqueue a durable investigation job (`force`; developer) |
 | `GET` | `/api/v1/repositories/{id}/runs/{run_id}/investigation/status` | Read investigation job status (viewer) |
 | `POST` | `/api/v1/webhooks/github` | HMAC-verified GitHub webhook receiver |
 
@@ -204,7 +205,18 @@ Errors use one envelope: `{"error": {"code": "...", "message": "...", "details":
 Cookie-authenticated mutations require the `X-CSRF-Token` header issued by
 `GET /api/v1/auth/csrf`; missing or mismatched tokens return
 `403 csrf_failed`. The webhook endpoint authenticates with HMAC instead and is
-exempt. Full API documentation is produced in Phase 13.
+exempt.
+
+See [docs/api/README.md](docs/api/README.md) for the full endpoint reference,
+roles/tenancy rules, error codes, request/response examples and webhook
+contract. The committed OpenAPI 3.1 snapshot is
+[docs/api/openapi.json](docs/api/openapi.json); regenerate it after route or
+schema changes with:
+
+```bash
+cd backend
+uv run python scripts/export_openapi.py ../docs/api/openapi.json
+```
 
 ## Database
 
@@ -237,9 +249,12 @@ set -a && . ../.env && set +a
 export TEST_DATABASE_URL="${DATABASE_URL%/*}/cifi_test"
 uv run pytest
 
+# API documentation drift checks
+uv run pytest tests/unit/test_openapi_safety.py tests/unit/test_openapi_docs.py
+
 # Quality gates
-uv run ruff format --check app tests
-uv run ruff check app tests
+uv run ruff format --check app tests scripts
+uv run ruff check app tests scripts
 uv run mypy app
 uv run --with pip-audit pip-audit
 uvx bandit -r app
@@ -274,6 +289,7 @@ npm audit --audit-level=high
 
 ## Documentation
 
+- [API reference](docs/api/README.md) ([OpenAPI snapshot](docs/api/openapi.json))
 - [Architecture overview](docs/architecture/overview.md)
 - [Database design proposal](docs/database/er-diagram.md)
 - [Architecture Decision Records](docs/adr/)

@@ -147,6 +147,24 @@ versioning follows [Semantic Versioning](https://semver.org/).
   log viewing, viewer report rendering); 454 backend tests and 12 frontend
   tests passing.
 
+- API reference (Phase 13) at `docs/api/README.md`: authentication/session and
+  CSRF flow, role and tenant rules, error envelope and error-code/status
+  table, limits, per-endpoint reference for health, auth, organisations,
+  members, repositories, GitHub App, workflow runs/jobs/logs, investigations
+  and webhooks, request/response examples, job lifecycle and end-to-end curl
+  examples.
+- Committed OpenAPI 3.1 snapshot `docs/api/openapi.json` (28 paths) and
+  deterministic exporter `backend/scripts/export_openapi.py`.
+- OpenAPI metadata: API description covering auth/CSRF/errors, tag
+  descriptions, redirect status/response documentation for OAuth login,
+  OAuth callback and GitHub App install callback, and endpoint descriptions
+  for logout, the queue-less webhook contract and inline/queued investigation
+  paths.
+- `backend/tests/unit/test_openapi_docs.py` verifies the committed snapshot
+  matches the live application schema, every OpenAPI path is present in the API
+  reference, operation IDs are unique with summaries and known tags, redirect
+  endpoints document `302`, and key contract topics remain documented.
+
 ### Security
 
 - `.env` is git-ignored and created with mode `600`.

@@ -154,3 +154,16 @@ Design choices:
 - **Polling over WebSockets.** While an investigation job is active the run
   page polls its status endpoint; this needs no extra infrastructure and
   stops on terminal states.
+
+
+## API documentation (Phase 13)
+
+The API contract is documented in `docs/api/README.md` and exported as a
+committed OpenAPI 3.1 snapshot (`docs/api/openapi.json`) by
+`backend/scripts/export_openapi.py`. The exporter builds the schema with
+explicit test settings and placeholder environment values, so it is
+deterministic and needs no database or credentials. Unit tests fail when the
+snapshot drifts, when an OpenAPI path is missing from the reference, when
+operation IDs/summaries/tags are malformed, or when redirect endpoints stop
+documenting `302`. FastAPI serves the live schema at `/openapi.json` and
+Swagger/ReDoc at `/docs` and `/redoc` when docs are enabled.

@@ -27,7 +27,16 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 OAuthClient = Annotated[GitHubOAuthClient, Depends(get_github_oauth_client)]
 
 
-@router.get("/github/login", summary="Start GitHub OAuth login")
+@router.get(
+    "/github/login",
+    status_code=status.HTTP_302_FOUND,
+    response_class=RedirectResponse,
+    summary="Start GitHub OAuth login",
+    description=(
+        "Creates a single-use OAuth state row, sets the short-lived HttpOnly "
+        "`cifi_oauth_state` cookie and redirects the browser to GitHub."
+    ),
+)
 def github_login(
     settings: SettingsDep,
     db: DbSession,
@@ -47,7 +56,17 @@ def github_login(
     return response
 
 
-@router.get("/github/callback", summary="Complete GitHub OAuth login")
+@router.get(
+    "/github/callback",
+    status_code=status.HTTP_302_FOUND,
+    response_class=RedirectResponse,
+    summary="Complete GitHub OAuth login",
+    description=(
+        "Validates the single-use state and authorization code, revokes any prior "
+        "session presented by the browser, creates a server-side session, sets the "
+        "HttpOnly session cookie and redirects to `FRONTEND_URL`."
+    ),
+)
 def github_callback(
     request: Request,
     settings: SettingsDep,
@@ -103,6 +122,10 @@ def github_callback(
     "/logout",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Revoke the current session",
+    description=(
+        "Revokes the current server-side session and clears the session cookie. "
+        "Cookie-authenticated calls require the `X-CSRF-Token` header."
+    ),
 )
 def logout(request: Request, settings: SettingsDep, db: DbSession) -> Response:
     raw_token = request.cookies.get(settings.session_cookie_name)
