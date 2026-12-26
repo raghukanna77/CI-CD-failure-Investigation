@@ -24,8 +24,9 @@ diagnosis instead of a single guessed root cause.
 > backend/frontend/E2E/security/container-SBOM checks, Dependabot, and
 > scan-clean production images), and final integration validation (clean
 > local + remote CI runs, production-stack role/backup/browser smoke checks)
-> are implemented and verified. Documentation polish (Phase 20) is complete;
-> final repository sync (Phase 21) remains. See
+> are implemented and verified. Documentation polish (Phase 20) and final
+> repository/GitHub sync (Phase 21) are complete; remaining **Planned** or
+> external-credential-dependent work is tracked in
 > [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack

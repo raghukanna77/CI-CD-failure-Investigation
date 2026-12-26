@@ -27,7 +27,7 @@ Last updated: 2026-12-26
 | 18 | CI/CD | **Complete** |
 | 19 | Final integration & validation | **Complete** |
 | 20 | Documentation & repository quality | **Complete** |
-| 21 | Git & GitHub management | In progress |
+| 21 | Git & GitHub management | **Complete** |
 
 ## Phase 0 - audit results
 
@@ -1935,6 +1935,60 @@ backend/tests/unit/test_ci_config.py,
   at-the-time "Not done in Phase N" lists; they are historical records, not
   current-state claims.
 
+## Phase 21 - Git & GitHub management (complete)
+
+### Why / what / how
+
+- **Why:** confirm the final public repository state matches the verified local
+  state, that no secrets or stray local files were committed, and that remote
+  CI is green on the delivered commits.
+- **What:** audited branch/remote/worktree status, commit conventions, tracked
+  files, ignored local artifacts, full-history secret scanning, remote
+  repository metadata/open PRs, and GitHub Actions results for the Phase 19/20
+  commits. No product code changed.
+- **How:** local git/Gitleaks checks plus the public GitHub REST API
+  (unauthenticated; `gh` is not installed) on 2026-12-26.
+
+### Verification (actually run, 2026-12-26)
+
+```text
+git status --short --branch                 main...origin/main clean, aligned
+git ls-files secret-like check              only .env.example and
+                                            frontend/.env.example tracked
+ignored local artifacts                     .env, .venv, node_modules, caches,
+                                            dist/test-results only (gitignored)
+recent commit subjects (22 commits)         all Conventional Commits
+Gitleaks 8.30.1 full-history detect         22 commits scanned, no leaks found
+                                            (exit 0)
+remote repository metadata                  public, default branch main,
+                                            license: none (documented in README)
+open pull requests                          13 Dependabot update PRs, none merged
+GitHub Actions run 51960748787 (ec09194)    completed success
+GitHub Actions run 51961106659 (1bc0c56)    completed success; all six jobs
+                                            (Workflow lint, Backend checks,
+                                            Frontend checks, Security scans,
+                                            Container build and scan,
+                                            Playwright E2E) successful
+this Phase 21 commit                        docs-only status/CHANGELOG update
+                                            pushed to origin/main; same CI
+                                            workflow runs on the push
+```
+
+### Remaining external / **Planned** work (unchanged)
+
+- Live GitHub OAuth/App/webhook end-to-end flow, real S3/MinIO integration,
+  public host/DNS/TLS/external WAF and a staging environment.
+- Branch protection/required checks enforcement, CodeQL/SARIF,
+  dependency-review action, secret scanning/push protection (need repository
+  admin/token).
+- Registry publishing, image signing/attestation, base/service image digest
+  pinning, automated CD, stateful PostgreSQL/Redis hardening, TLS to datastores,
+  secret manager, encrypted offsite backups, centralized logs/metrics/tracing/
+  alerting and multi-host/autoscaling.
+- Merging Dependabot PRs remains a repository-owner decision; no dependency PRs
+  were merged or auto-merged here.
+- Selecting and adding an open-source `LICENSE` file remains an owner decision.
+
 ## Security integration
 
 ### Threat model
@@ -2087,19 +2141,14 @@ verified with `docker inspect`, HTTP probes and database privilege probes (see
    (`docker-compose.prod.yml`) with unprivileged nginx serving the SPA and
    proxying the API, internal-only PostgreSQL/Redis, one-shot migrations and a
    least-privilege `cifi_app` runtime role; external TLS terminates at a
-   proxy/ingress not provisioned here. Multi-host/Kubernetes, managed
-   datastores, secret manager, image digest pinning/scanning and offsite backup
-   automation remain planned.
+   proxy/ingress not provisioned here. Trivy scanning/SBOM and image promotion
+   checks are implemented in CI; multi-host/Kubernetes, managed datastores,
+   secret manager, registry publishing/signing, image digest pinning and
+   offsite backup automation remain **Planned**.
 
 ## Next implementation task
 
-**Phase 21 - Git & GitHub management**:
-
-1. Verify clean working tree, `main` branch alignment with `origin/main`, no
-   untracked/ignored secrets or stray local files, and conventional commit
-   history.
-2. Observed final GitHub Actions run for the Phase 20 push and record its exact
-   status; confirm Dependabot/PR state without merging anything unrequested.
-3. Produce the final repository status/verification summary (what is
-   implemented, tested, deployed locally, and what remains **Planned** or needs
-   external credentials/admin access), with no unverified claims.
+All planned phases (0-21) are complete. Follow-ups are tracked in the technical
+debt, known issues and **Planned** lists above; none require further local code
+changes without external credentials, a staging host, repository-admin access
+or an owner decision (license, dependency PR merges, public deployment).
