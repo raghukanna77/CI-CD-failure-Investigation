@@ -16,6 +16,7 @@ dependencies = [
     "httpx>=0.28,<1.0",
     "celery>=5.4,<6.0",
     "redis>=5,<7.0",
+    "packaging>=24,<27",
 ]
 
 [project.optional-dependencies]

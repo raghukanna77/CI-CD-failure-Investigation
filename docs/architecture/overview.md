@@ -201,3 +201,18 @@ snapshot drifts, when an OpenAPI path is missing from the reference, when
 operation IDs/summaries/tags are malformed, or when redirect endpoints stop
 documenting `302`. FastAPI serves the live schema at `/openapi.json` and
 Swagger/ReDoc at `/docs` and `/redoc` when docs are enabled.
+
+
+## Deployment topology (Phase 17)
+
+Local development runs PostgreSQL and Redis in `docker-compose.yml` and the API
+/ Vite dev server on the host. The production-style single-host stack is
+`docker-compose.prod.yml`: an unprivileged nginx container serves the built
+static SPA and proxies same-origin `/api` and `/health*` to the API; the API,
+Celery worker and Beat run as non-root uid `10001` with read-only root
+filesystems and dropped capabilities; PostgreSQL and Redis are internal-only;
+one-shot `migrate` and `db-init` jobs apply Alembic migrations and create the
+least-privilege `cifi_app` runtime DB role. Raw logs use a shared `log_data`
+volume on one host or S3-compatible storage for multi-host deployments. TLS is
+terminated by an external proxy/ingress that is not provisioned by this repo.
+See [docs/deployment/README.md](../deployment/README.md).

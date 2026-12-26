@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.12
+- **Version:** 1.13
 - **Date:** 2026-12-26
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 16
-  and the planned Phase 17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 17
+  (including the production-style Compose deployment).
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,10 +11,12 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 16)
+### Implemented today (through Phase 17)
 
 ```
-Developer ──HTTPS/HTTP──> React SPA (Vite dev server in development)
+Developer ──HTTPS──> TLS proxy/ingress (**not provisioned here**) ──HTTP loopback:8080──> nginx-unprivileged static SPA (+ /api, /health proxy; /metrics -> 404)
+   │                         │
+   │                         └── development: Vite dev server proxies /api,/health to :8000
    │                         └─ typed fetch client: session cookie + memory-only X-CSRF-Token
    └──/api/v1/* (Vite proxy or same-origin reverse proxy)
                                │
@@ -61,26 +63,42 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
   (`/metrics`, disabled in production by default and bearer-token protected
   when enabled). Redis is a JSON-only broker with no result backend;
   PostgreSQL remains the source of truth.
-- PostgreSQL runs in a container bound to `127.0.0.1:5432`
-  (`docker-compose.yml`). Log bodies live in local filesystem storage
-  (development) or S3-compatible object storage; PostgreSQL holds metadata,
-  server-generated storage keys, reports, classifications, comparisons,
-  bounded redacted evidence excerpts and hypotheses only.
-- Configuration comes from environment variables / `.env`
-  (`backend/app/core/config.py`); secrets use `SecretStr`.
+- Local development: PostgreSQL and Redis run in containers bound to
+  `127.0.0.1:5432` / `127.0.0.1:6379` (`docker-compose.yml`). Production-style
+  deployment (`docker-compose.prod.yml`, docs/deployment/README.md): only
+  `frontend` (unprivileged nginx, port `8080`) is published on `127.0.0.1`;
+  PostgreSQL/Redis publish no host ports; `api`/`worker`/`beat` run as uid
+  `10001` with read-only root filesystems, `cap_drop: ALL`, `tmpfs /tmp` and
+  `no-new-privileges`; one-shot `migrate` runs as the schema owner and
+  `db-init` grants a least-privilege `cifi_app` runtime role DML only, with
+  `audit_logs` UPDATE/DELETE/TRUNCATE and `alembic_version` writes revoked.
+  App images are built from `uv.lock`/`package-lock.json`; `.env*` files are
+  excluded from build contexts and containers read `.env.production` at
+  runtime. Trivy scanning, digest pinning, secret-manager delivery, TLS to
+  PostgreSQL/Redis and hardening of the stateful PostgreSQL/Redis containers
+  remain **Planned**.
+- Log bodies live in local filesystem storage (development; shared `log_data`
+  volume on the single-host production stack) or S3-compatible object storage;
+  PostgreSQL holds metadata, server-generated storage keys, reports,
+  classifications, comparisons, bounded redacted evidence excerpts and
+  hypotheses only.
+- Configuration comes from environment variables / `.env` (or
+  `.env.production`) (`backend/app/core/config.py`); secrets use `SecretStr`.
 - Tests: `backend/tests/`.
 
 ### Planned (not built)
 
 - Optional LLM explanation adapter (evidence-bounded, no tools, must not
   override deterministic analysis).
-- Dedicated worker/beat containers and production Redis TLS (Phase 17).
-- Application containers (Phase 17).
+- Trivy image scans / digest pinning / image signing (Phase 18 CI); TLS to
+  PostgreSQL and Redis; Docker/orchestrator secret delivery; hardening of the
+  official PostgreSQL/Redis containers; multi-host deployment.
 - Automatic audit-log retention/purge and per-tenant task quotas (tracked
-  post-Phase-15; audit rows are append-only with no API update/delete).
+  post-Phase-15; audit rows are append-only in the app and have UPDATE/DELETE/
+  TRUNCATE revoked for the runtime DB role; the owner role still owns them).
 - Centralized log shipping/retention, worker HTTP metrics endpoints,
-  distributed tracing/error-tracking SDKs, and ingress/network restriction of
-  `/metrics` (Phase 17+).
+  distributed tracing/error-tracking SDKs, encrypted offsite backup automation,
+  and external TLS proxy/WAF/ingress provisioning (Phase 17+).
 
 Threats below cover both what exists and what is about to be built, because
 security decisions made in Phase 3-6 are expensive to reverse.
@@ -109,15 +127,15 @@ security decisions made in Phase 3-6 are expensive to reverse.
 
 | ID | Boundary | Protocol / auth today | Status |
 |---|---|---|---|
-| B1 | Browser → frontend | React SPA over HTTP on Vite dev proxy locally; HTTPS + static hosting with CSP/security headers in production | Implemented (Phase 12); production TLS/CSP hosting planned Phase 17 |
-| B2 | Frontend → backend API | Same-origin `/api` proxy (HTTP local, HTTPS production) + `HttpOnly`/`SameSite=Lax` session cookie + per-session `X-CSRF-Token` header on unsafe methods; fixed-window per-IP rate limits | Implemented (Phases 12/15); production TLS planned Phase 17 |
-| B3 | Backend → PostgreSQL | TCP + password; `SecretStr`; loopback-only locally | Partial (no TLS locally, single DB role) |
-| B4 | Backend → Redis | TCP + password, loopback-bound locally (Redis 7, AOF) | Implemented locally (Phase 11); TLS/private network planned Phase 17 |
+| B1 | Browser → frontend | React SPA over HTTP on Vite dev proxy locally; unprivileged nginx static SPA with CSP/security headers in production Compose | Implemented (Phases 12/17); external TLS terminator not provisioned here |
+| B2 | Frontend → backend API | Same-origin `/api` proxy (Vite local, nginx in production Compose) + `HttpOnly`/`SameSite=Lax` session cookie + per-session `X-CSRF-Token` header on unsafe methods; fixed-window per-IP rate limits | Implemented (Phases 12/15/17); external TLS terminator not provisioned here |
+| B3 | Backend → PostgreSQL | TCP + password; `SecretStr`; loopback locally, internal Docker network in production Compose; owner migration role vs DML-only `cifi_app` runtime role | Implemented roles/network isolation (Phase 17); TLS to PostgreSQL **Planned** |
+| B4 | Backend → Redis | TCP + password, loopback-bound locally (Redis 7, AOF); internal Docker network only in production Compose | Implemented (Phases 11/17); Redis TLS/ACLs **Planned** |
 | B5 | Backend → Celery workers | Redis broker, JSON-only serialization, durable PostgreSQL job guard, idempotent workers | Implemented (Phase 11) |
 | B6 | Backend → GitHub API | HTTPS + App JWT (RS256, 9 min) / cached installation token | Implemented |
 | B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 over raw body; delivery ID idempotency; 1 MB body cap; per-IP webhook rate limit | Implemented (Phases 5/15) |
 | B8 | GitHub logs → redaction/storage/parser | Untrusted bytes; bounded download, control-sequence stripping and secret redaction before storage; deterministic bounded parser; frontend renders as escaped text | Implemented Phases 6-12 |
-| B9 | Containers → host | Docker isolation | Partial (Postgres/Redis local containers; no app image yet, Phase 17) |
+| B9 | Containers → host | Docker isolation; app containers non-root (uid 10001/101), read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, no socket/bind mounts; datastores internal-only | Implemented for app containers (Phase 17); Trivy/digest pinning and stateful container hardening **Planned** |
 
 ## 4. Attacker capabilities
 
@@ -275,8 +293,10 @@ Planned / Accepted.
   containing literal `<script>window.__xss = true</script>` and
   `<img src=x onerror="window.__xss = true">` is rendered as visible text with
   no script/img element created and no `window.__xss` side effect; it also
-  checks auth/CSRF data is absent from browser storage. Static-hosting CSP and
-  security headers for the built SPA remain **Planned** (Phase 17).
+  checks auth/CSRF data is absent from browser storage. Phase 17 adds
+  static-hosting CSP and security headers for the built SPA in
+  `frontend/nginx.conf` (verified by HTTP header checks and a Playwright smoke
+  against the production-style Compose frontend).
 
 ### T07 — No audit trail for investigations (Repudiation) — Medium
 
@@ -306,9 +326,13 @@ Planned / Accepted.
   `403`, cross-tenant/non-member `404`) and hides organisation-less auth
   events (`tests/integration/test_audit_api.py`). Worker completion events are
   asserted in `tests/integration/test_orchestration_jobs.py`
-  (`test_worker_completion_records_system_audit_event`). **Gap:** no automatic
-  audit-log retention/purge yet and no immutability constraint at the DB role
-  level; both are tracked for later hardening.
+  (`test_worker_completion_records_system_audit_event`). Phase 17 adds
+  least-privilege runtime DB grants: `cifi_app` keeps SELECT/INSERT on
+  `audit_logs` while UPDATE/DELETE/TRUNCATE are revoked
+  (`infrastructure/postgres/init-runtime-role.sql`, verified against the
+  Compose stack). **Gap:** no automatic audit-log retention/purge yet, and the
+  database owner/migration role can still modify rows; tracked for later
+  hardening.
 
 ### T08 — Secret leakage via logs or error responses (Information disclosure) — High
 
@@ -447,9 +471,10 @@ Planned / Accepted.
   Celery message, injects a task with an arbitrary run id/force flag to rerun
   investigations, overwrite reports, or trigger expensive work.
 - **Mitigation (implemented):**
-  1. Redis is bound to `127.0.0.1` in Compose, password-protected
+  1. Redis is bound to `127.0.0.1` in local Compose, password-protected
      (`REDIS_PASSWORD`), AOF-persisted and never exposed publicly; production
-     must use a private network/TLS (`rediss://`, Phase 17).
+     Compose keeps it on an internal Docker network with no published port.
+     TLS/mutual auth (`rediss://`) on Redis remains **Planned**.
   2. Celery accepts JSON content only (`task_serializer`/`accept_content`),
      uses no result backend and tasks carry only a run UUID, force flag and
      task id — no callables, paths, URLs or log contents.
@@ -467,10 +492,10 @@ Planned / Accepted.
   `tests/unit/test_orchestration.py` (JSON-only config, eager broker behavior),
   `tests/integration/test_orchestration_api.py` (RBAC/tenant scoping, generic
   `queue_unavailable`).
-- **Residual risk:** Redis is a trusted internal dependency; compromise of the
-  Redis password or host access remains high impact until network isolation/
-  TLS and least-privilege deployment are implemented in Phase 17. There is no
-  per-tenant task quota yet.
+- **Residual risk:** Redis is a trusted internal dependency; production
+  Compose provides network isolation (no published port) and least-privilege
+  DB roles, but compromise of the Redis password or host access remains high
+  impact until Redis TLS/ACLs are added. There is no per-tenant task quota yet.
 
 ### T12 — Excessive information in health/docs/metrics (Information disclosure) — Low
 
@@ -494,9 +519,13 @@ Planned / Accepted.
   leakage and bounded labels.
 - **Status:** **Implemented** for payload content, metrics access control and
   disabling docs in production by default (`docs_enabled_resolved`,
-  `DOCS_ENABLED` override). Residual risk: `/metrics` is per-process and not
-  covered by the `/api/v1` rate-limit buckets; restrict it at the
-  ingress/network layer when enabled. See T24.
+  `DOCS_ENABLED` override). Phase 17 deployment: production Compose publishes
+  only the frontend on loopback, and `frontend/nginx.conf` returns `404` for
+  `/metrics` (verified over HTTP); scrape `api:8000` on the internal network
+  only and block `/metrics` at the external TLS proxy as documented. Residual
+  risk: `/metrics` is per-process and not covered by the `/api/v1` rate-limit
+  buckets; it depends on correct ingress/network configuration when enabled.
+  See T24.
 
 ### T13 — Unbounded log download/parse (Denial of service) — High
 
@@ -597,6 +626,9 @@ Planned / Accepted.
   counted) → `413`; webhook cap/signature rejection bounds unauthenticated
   work; Celery mode publishes investigation tasks after commit and
   queue/status endpoints are authenticated with RBAC and bounded queries.
+  Phase 17 Compose configures `RATE_LIMIT_TRUSTED_PROXY_HOPS=1` for the
+  bundled frontend nginx (which appends the observed client address), and
+  documents increasing it only when another trusted proxy is added.
   **Residual risk:** limits are per-IP, so clients behind one NAT share a
   budget; in-process fallback is per worker process; there is no edge/WAF DDoS
   protection yet; API/webhook ingestion still executes bounded synchronous DB
@@ -667,11 +699,27 @@ Planned / Accepted.
 - **Impact:** host takeover.
 - **Mitigation:** multi-stage build; non-root user; `read_only` root filesystem
   with explicit tmpfs; `cap_drop: ALL`; no `privileged`; no Docker socket;
-  internal network; Trivy scan.
+  internal network; least-privilege runtime DB role; restrictive frontend CSP;
+  Trivy scan in CI; digest-pinned base images.
 - **Verification test:** `docker inspect` assertions in CI; Trivy report.
-- **Status:** **Planned — Phase 17.** Compose currently runs PostgreSQL 16 and
-  Redis 7 (both bound to loopback with required passwords and named volumes);
-  the API/worker/beat images do not exist yet.
+- **Status:** **Implemented — Phase 17** for the application containers with
+  residual gaps. `backend/Dockerfile` and `frontend/Dockerfile` are multi-stage
+  from locked dependencies; runtime users are uid `10001` and unprivileged
+  nginx uid `101`; `docker-compose.prod.yml` sets `read_only: true`,
+  `tmpfs /tmp` (plus nginx cache), `cap_drop: ALL` and
+  `no-new-privileges:true` for migrate/db-init/api/worker/beat/frontend, with
+  no privileged mode, Docker socket or bind mounts; PostgreSQL/Redis publish
+  no host ports and sit on an internal bridge network;
+  `infrastructure/postgres/init-runtime-role.sql` separates the migration
+  owner from the DML-only `cifi_app` role (audit UPDATE/DELETE/TRUNCATE
+  revoked); nginx sets CSP/security headers and blocks `/metrics`. Verified on
+  2026-12-26 with `docker inspect`, HTTP probes and privilege probes (see
+  docs/deployment/README.md); static config invariants are covered by
+  `backend/tests/unit/test_deployment_config.py`. **Gaps:** Trivy/SBOM/signing
+  and digest pinning are **Planned** for Phase 18 CI (no local Trivy; Docker
+  Scout requires a Docker ID login); PostgreSQL/Redis still run official
+  images without read-only rootfs/`cap_drop`; no TLS to PostgreSQL/Redis; no
+  secret manager; no public TLS proxy was provisioned or tested.
 
 ### T19 — Prompt injection through logs or repository content (Elevation of privilege) — High
 
@@ -764,24 +812,24 @@ Planned / Accepted.
 
 | Limitation | Impact | Revisit |
 |---|---|---|
-| Static frontend hosting CSP/security headers | The SPA has no HTML injection path and React escapes text, but the production static server's CSP/headers are not configured yet | Phase 17 |
-| Rate limits are per-IP with no edge/WAF layer | Clients behind one NAT share a budget; in-process fallback (without Redis) is per worker; production requires Redis/Celery and rejects disabled limiting | Phase 17 deployment |
+| External TLS proxy/ingress/WAF not provisioned | Frontend nginx serves CSP/security headers on loopback HTTP; production relies on an external TLS terminator (HSTS, HTTPS redirect, public `/metrics` block) not deployed here | Deployment/platform hardening |
+| Rate limits are per-IP with no edge/WAF layer | Clients behind one NAT share a budget; in-process fallback (without Redis) is per worker; production requires Redis/Celery and rejects disabled limiting; production Compose sets the bundled nginx hop count to `1` | Per-tenant quotas / edge WAF **Planned** |
 | Webhook payloads stored verbatim (bounded by `WEBHOOK_MAX_BODY_BYTES`) | Payloads of ignored events are retained in `webhook_deliveries` until retention jobs exist | Phase 6/11 |
 | Webhook metadata ingestion is synchronous in the request | Investigations are handed off to Celery after commit in celery mode, but bursts still hold DB connections briefly; per-IP webhook limit bounds request rate | Continuous |
 | No automatic audit-log retention/purge | `audit_logs` is append-only and admin/tenant-scoped, but rows (IP/User-Agent/bounded context) accumulate until a retention job exists | Post-Phase-15 observability |
-| No centralized log shipping/retention, tracing or error-tracking SDK | Logs are structured/redacted on stdout and correlated by `request_id`; retention/aggregation depends on the deployment log platform. No OpenTelemetry/Sentry collector or credentials exist locally | Phase 17+ |
-| Metrics are per process and `/metrics` is not rate-limited | Multiple API workers need per-instance scraping/aggregation; Celery workers expose outcomes through correlated logs (no HTTP metrics endpoint yet). Restrict `/metrics` at ingress/network when enabled | Phase 17+ |
+| No centralized log shipping/retention, tracing or error-tracking SDK | Logs are structured/redacted on stdout and correlated by `request_id`; retention/aggregation depends on the deployment log platform. No OpenTelemetry/Sentry collector or credentials exist locally | Deployment platform **Planned** |
+| Metrics are per process and `/metrics` is not rate-limited | Multiple API workers need per-instance scraping/aggregation; Celery workers expose outcomes through correlated logs (no HTTP metrics endpoint yet). Production Compose blocks `/metrics` in nginx and publishes only frontend loopback; scrape API internally and block at external ingress | Deployment platform **Planned** |
 | Metrics bearer token is static | Token is a `SecretStr` validated at startup; rotation requires a restart/secret-manager update | Deployment concern |
 | Workflow metadata is ingested for every installation repository | Storage grows for unmonitored repos; investigation auto-enqueue filters by `monitoring_enabled` | Continuous, documented |
-| Installation tokens cached per process | API and worker processes each mint one token; unlink removes local rows but GitHub token expires on its TTL | Phase 17 |
+| Installation tokens cached per process | API and worker processes each mint one token; unlink removes local rows but GitHub token expires on its TTL | Multi-host scaling |
 | Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
-| No TLS to PostgreSQL locally | Loopback only | Phase 17 |
+| No TLS to PostgreSQL/Redis | Loopback locally and internal Docker network in production Compose; add TLS for cross-host deployments | Production hardening **Planned** |
 | Secret detection is pattern-based | Misses bespoke/encoded secrets; documented in T10 | Revisit with ruleset version bumps |
 | Evidence excerpts stored in PostgreSQL | **Reviewed — Phase 15:** bounded (<=500 chars), control-stripped, built only from redacted stored-log excerpts, tenant-scoped through report access; retention follows the report/run lifecycle (no separate evidence TTL yet) | Future retention policy |
-| Audit and evidence rows are not database-enforced append-only | Application has no audit update/delete route and audit helper only inserts; a compromised runtime DB role could still modify rows until least-privilege DB roles/grants are added | Phase 17 |
+| Audit rows: runtime role is append-only, owner can still modify | Phase 17 revokes UPDATE/DELETE/TRUNCATE on `audit_logs` from the `cifi_app` runtime role (verified); the migration/owner role still owns the table and no retention/purge job exists | Retention job / owner separation **Planned** |
 | Optional LLM explanation adapter not built | Deterministic engine fully covers diagnosis/evidence/hypotheses; no LLM dependency or credential handling exists | Opt-in future |
 | Inline mode executes investigations synchronously | Development/manual fallback only; production requires Celery + Redis | Continuous, documented |
-| Local Redis has no TLS and uses a shared password | Loopback-bound dev broker only; production needs private network/TLS/ACLs | Phase 17 |
+| Redis has no TLS/ACLs | Loopback locally; internal-only with password in production Compose; add TLS/ACLs for cross-host/external Redis | Production hardening **Planned** |
 | No per-tenant task quotas | Per-IP API rate limits and webhook HMAC limit request abuse, but an authenticated member can still enqueue heavy work up to the request rate | Post-Phase-15 |
 | `pytest` Starlette/httpx deprecation warning | Test tooling only, no runtime impact | Upstream `httpx2` support |
 
@@ -805,13 +853,13 @@ Planned / Accepted.
 | T19 | Prompt injection | High | Partial (deterministic parser/classifier/comparison/hypotheses; no LLM yet) | 10 |
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
-| T06 | Log/terminal injection | Medium | **Implemented** (backend strip/redaction + React text rendering/URL allowlists; static-hosting CSP Phase 17) | 6/8/10/12 |
-| T07 | Missing audit trail | Medium | **Implemented** (append-only audit rows for auth, membership, GitHub, workflow/log and investigation transitions; admin read endpoint; retention pending) | 3/7/10/11/15 |
+| T06 | Log/terminal injection | Medium | **Implemented** (backend strip/redaction + React text rendering/URL allowlists; nginx CSP/security headers implemented Phase 17) | 6/8/10/12/17 |
+| T07 | Missing audit trail | Medium | **Implemented** (append-only audit rows for auth, membership, GitHub, workflow/log and investigation transitions; admin read endpoint; runtime DB role audit UPDATE/DELETE/TRUNCATE revoked; retention/owner-role gap pending) | 3/7/10/11/15/17 |
 | T15 | Unauthenticated DoS | Medium | **Implemented** (per-IP rate limits on auth/webhook/API + body cap + webhook HMAC + post-commit queue handoff; no edge WAF or per-tenant quota) | 15 |
 | T16 | SQL injection | Medium | Implemented by construction | - |
-| T18 | Container privilege | Medium | Planned | 17 |
+| T18 | Container privilege | Medium | **Implemented** (app containers non-root/read-only/cap_drop ALL/no-new-privileges, internal datastores, least-privilege DB role; Trivy/digest pinning and stateful container hardening pending) | 17 |
 | T20 | Malicious agent skill | Medium | Partial | now |
-| T12 | Health/docs/metrics disclosure | Low | **Implemented** (metrics disabled by default in production + bearer token when enabled; ingress restriction pending) | 10/16 |
+| T12 | Health/docs/metrics disclosure | Low | **Implemented** (metrics disabled by default in production + bearer token when enabled; frontend nginx denies /metrics and only frontend loopback port is published; external ingress restriction pending) | 10/16/17 |
 | T24 | Metrics/log telemetry exposure or cardinality abuse | Medium | **Implemented** (bounded labels/cardinality, redacted logs, validated task correlation; no log shipping/worker metrics endpoint yet) | 16 |
 
 ## 9. Review triggers
@@ -827,5 +875,7 @@ Re-run this threat model when:
 - rate limits, audit events, proxy trust or HTTP middleware change (Phase 15),
 - observability/retention behaviour changes (Phase 16: logs, metrics,
   `/metrics` access, task correlation),
-- the first container image is built (Phase 17),
+- container images or deployment topology change (Phase 17 built app images and
+  production Compose; re-review for future ingress/TLS proxy, image scanning,
+  secret manager or stateful container hardening),
 - any new external integration or data store is introduced.

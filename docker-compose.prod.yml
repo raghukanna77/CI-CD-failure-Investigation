@@ -1,0 +1,320 @@
+# Production-style single-host Compose stack.
+#
+# Usage (see docs/deployment/README.md):
+#   cp .env.example .env.production   # edit every placeholder
+#   APP_ENV_FILE=.env.production docker compose --env-file .env.production \
+#     -f docker-compose.prod.yml up -d --build
+#
+# Topology:
+#   internet/TLS proxy -> frontend (nginx static SPA + /api,/health proxy)
+#                            |
+#                            v
+#                         api (uvicorn) -- postgres, redis
+#                            |
+#                     worker + beat (Celery) -- postgres, redis, log volume
+#
+# PostgreSQL and Redis are not published on the host. The frontend port is
+# bound to loopback by default; put a TLS-terminating reverse proxy in front.
+# The migration job runs as the database owner; API/worker/beat use the
+# least-privilege runtime role created by db-init.
+
+name: ci-failure-investigator-prod
+
+x-backend-env: &backend-env
+  ENVIRONMENT: production
+  ORCHESTRATION_BACKEND: celery
+  RATE_LIMIT_ENABLED: "true"
+  # One trusted proxy hop: the frontend nginx appends the real client address.
+  # Increase only if an additional trusted proxy is placed in front of nginx.
+  RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"
+  LOG_STORAGE_LOCAL_ROOT: /var/lib/cifi/logs
+  METRICS_ENABLED: ${METRICS_ENABLED:-false}
+  METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:-}
+
+x-app-database-url: &app-database-url
+  DATABASE_URL: postgresql+psycopg://${APP_DB_USER:-cifi_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-cifi}
+
+x-redis-url: &redis-url
+  REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cifi}
+      POSTGRES_USER: ${POSTGRES_USER:-cifi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'REDISCLI_AUTH="$${REDIS_PASSWORD}" redis-cli --no-auth-warning ping | grep -q PONG',
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - ${APP_ENV_FILE:-.env.production}
+    environment:
+      ENVIRONMENT: production
+      ORCHESTRATION_BACKEND: celery
+      RATE_LIMIT_ENABLED: "true"
+      METRICS_ENABLED: "false"
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-cifi}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-cifi}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      POSTGRES_PASSWORD: ""
+      APP_DB_PASSWORD: ""
+      REDIS_PASSWORD: ""
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
+    <<: *hardening
+    restart: "no"
+
+  db-init:
+    image: postgres:16-alpine
+    user: "postgres"
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-cifi}
+      POSTGRES_USER: ${POSTGRES_USER:-cifi}
+      APP_DB_USER: ${APP_DB_USER:-cifi_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set}
+    volumes:
+      - ./infrastructure/postgres/init-runtime-role.sql:/sql/init-runtime-role.sql:ro
+    command:
+      [
+        "sh",
+        "-c",
+        'psql -v ON_ERROR_STOP=1 --host postgres --username "$$POSTGRES_USER" --dbname "$$POSTGRES_DB" --file /sql/init-runtime-role.sql',
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - backend
+    <<: *hardening
+    restart: "no"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - ${APP_ENV_FILE:-.env.production}
+    environment:
+      <<: [*backend-env, *app-database-url, *redis-url]
+      POSTGRES_PASSWORD: ""
+      APP_DB_PASSWORD: ""
+      REDIS_PASSWORD: ""
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--no-proxy-headers",
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      db-init:
+        condition: service_completed_successfully
+    expose:
+      - "8000"
+    networks:
+      - backend
+      - edge
+    volumes:
+      - log_data:/var/lib/cifi/logs
+    <<: *hardening
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - ${APP_ENV_FILE:-.env.production}
+    environment:
+      <<: [*backend-env, *app-database-url, *redis-url]
+      POSTGRES_PASSWORD: ""
+      APP_DB_PASSWORD: ""
+      REDIS_PASSWORD: ""
+    command:
+      [
+        "celery",
+        "-A",
+        "app.orchestration.celery_app:celery_app",
+        "worker",
+        "-Q",
+        "${CELERY_TASK_QUEUE:-investigations}",
+        "--loglevel=${LOG_LEVEL:-INFO}",
+        "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}",
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      db-init:
+        condition: service_completed_successfully
+    networks:
+      - backend
+    volumes:
+      - log_data:/var/lib/cifi/logs
+    <<: *hardening
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A app.orchestration.celery_app:celery_app inspect ping --timeout 5 | grep -q pong",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - ${APP_ENV_FILE:-.env.production}
+    environment:
+      <<: [*backend-env, *app-database-url, *redis-url]
+      POSTGRES_PASSWORD: ""
+      APP_DB_PASSWORD: ""
+      REDIS_PASSWORD: ""
+    command:
+      [
+        "celery",
+        "-A",
+        "app.orchestration.celery_app:celery_app",
+        "beat",
+        "--loglevel=${LOG_LEVEL:-INFO}",
+        "--schedule=/tmp/celerybeat-schedule",
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      db-init:
+        condition: service_completed_successfully
+    networks:
+      - backend
+    <<: *hardening
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - edge
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  log_data:
+
+networks:
+  backend:
+    driver: bridge
+  edge:
+    driver: bridge

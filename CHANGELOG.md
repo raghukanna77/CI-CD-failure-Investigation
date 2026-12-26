@@ -350,3 +350,49 @@ versioning follows [Semantic Versioning](https://semver.org/).
   `tests/integration/test_webhooks.py` and
   `tests/integration/test_orchestration_jobs.py`.
 - No database migration required.
+
+### Phase 17 - Dockerization and deployment
+
+- Multi-stage `backend/Dockerfile` (locked `uv sync --frozen --no-dev --extra s3`,
+  Python 3.13 slim runtime, non-root uid `10001`, no build tools, no `.env`
+  in build context, uvicorn `--no-proxy-headers`) shared by API, Celery worker,
+  Beat and migration job; multi-stage `frontend/Dockerfile` (`npm ci` build,
+  `nginxinc/nginx-unprivileged:1.27-alpine` runtime on port 8080).
+- `docker-compose.prod.yml` single-host stack with `postgres`, `redis`,
+  one-shot `migrate` (`alembic upgrade head`) and `db-init`, `api`, `worker`,
+  `beat` and `frontend`. App containers use `read_only: true`, tmpfs `/tmp`,
+  `cap_drop: ALL`, `no-new-privileges:true`, no privileged mode, no Docker
+  socket and no host bind mounts. PostgreSQL/Redis publish no host ports;
+  only frontend is published on `127.0.0.1:8080` by default. Service
+  environment defaults to `.env.production` (override `APP_ENV_FILE`), with
+  owner DB credentials restricted to postgres/migrate/db-init and API/worker/
+  beat connecting via `DATABASE_URL` for `APP_DB_USER`; production settings
+  (`ENVIRONMENT=production`, `ORCHESTRATION_BACKEND=celery`,
+  `RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_TRUSTED_PROXY_HOPS=1`) are set.
+- Least-privilege runtime database role
+  (`infrastructure/postgres/init-runtime-role.sql`): `cifi_app` receives DML
+  only; `CREATE` on `public`, `alembic_version` writes and `audit_logs`
+  UPDATE/DELETE/TRUNCATE are revoked; idempotent `db-init` reruns after
+  migrations.
+- Static frontend origin (`frontend/nginx.conf`): SPA fallback, same-origin
+  `/api` and `/health` proxying, `client_max_body_size 1m`, `server_tokens
+  off`, `/metrics` always `404`, and CSP `default-src 'self'` plus
+  `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`,
+  `Permissions-Policy` and `Cross-Origin-Opener-Policy` headers.
+- Deployment documentation: `docs/deployment/README.md` (topology,
+  configuration, TLS/reverse-proxy/ingress and `/metrics` guidance, verified
+  checks, explicit **Planned** gaps) and `docs/deployment/RUNBOOK.md`
+  (deploy/update/rollback, backup/restore, Redis/PostgreSQL outage, secret
+  rotation, logs/metrics, worker scaling, incident checklist); `.env.example`
+  documents production runtime-role and Compose variables.
+- Tests: `backend/tests/unit/test_deployment_config.py` guards Dockerfiles,
+  nginx CSP/`/metrics` denial, Compose hardening/internal ports/runtime role,
+  SQL grants, env example and deployment docs.
+- Dependencies: added explicit `packaging>=24,<27` (already in `uv.lock` for
+  pytest; now present in the runtime image) and rebuilt lockfile.
+- Security docs updated: threat model v1.13 (T18 container privilege now
+  implemented with residual gaps; T06/T07/T12/T15 updated; Trivy/digest
+  pinning, stateful container hardening, secret manager, TLS to datastores,
+  encrypted offsite backups still **Planned**), security architecture v1.12
+  (new deployment/container hardening section and verification record).
+- No database migration required.

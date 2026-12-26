@@ -1,14 +1,16 @@
 # Security architecture
 
-- **Version:** 1.11
+- **Version:** 1.12
 - **Date:** 2026-12-26
-- **Scope:** controls implemented through Phase 16 (backend workflow/log
+- **Scope:** controls implemented through Phase 17 (backend workflow/log
   retrieval, redaction, storage, deterministic parsing, classification,
   historical comparison, evidence/hypotheses, Celery/Redis orchestration,
   React frontend, CSRF protection, Playwright browser E2E on an isolated
   seeded stack, fixed-window per-IP rate limiting, append-only audit
-  events/read API, and structured logs/metrics with task correlation).
-  Planned controls are labelled **Planned**.
+  events/read API, structured logs/metrics with task correlation, and the
+  production-style Docker Compose deployment: non-root/read-only app
+  containers, unprivileged static frontend with CSP, least-privilege
+  PostgreSQL runtime role). Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -59,7 +61,7 @@ flow does not require it for confidential clients; the client secret stays
 server-side). Per-session CSRF headers for state-changing API requests are
 implemented (see section 2.9). Auth endpoints are rate-limited per resolved
 client IP (see section 2.10); edge/WAF DDoS protection remains **Planned**
-(Phase 17 deployment).
+(no external TLS proxy/WAF was provisioned; Phase 18+).
 
 ## 2. Authorization model (implemented)
 
@@ -227,8 +229,9 @@ only field locations, never values.
 Repository lookups require the payload's repository to belong to the payload's
 installation, so a signed payload cannot map a repository into another tenant's
 installation. Events for unknown installations or repositories are ignored.
-Investigation enqueueing is **Planned** for Phase 11 (Celery/Redis); today the
-endpoint stores run/job metadata synchronously.
+Investigation auto-enqueue is implemented in Phase 11 (Celery/Redis): failed
+monitored runs are queued after the webhook transaction commits; the endpoint
+still stores run/job metadata synchronously.
 
 ### Tests
 
@@ -302,8 +305,7 @@ endpoint stores run/job metadata synchronously.
    response is JSON, so log text cannot become HTML.
 
 `purge_expired_logs` deletes expired artifacts and their rows; a storage delete
-failure leaves the row for retry. It is a service function today and is
-**Planned** to be scheduled from a worker in Phase 11.
+failure leaves the row for retry. It is scheduled from Celery Beat (Phase 11).
 
 ### Endpoints and RBAC
 
@@ -552,11 +554,12 @@ Celery 5.7 + Redis 6 are used for **queueing only**; PostgreSQL
   `tests/integration/test_orchestration_jobs.py`,
   `tests/integration/test_orchestration_api.py`,
   `tests/integration/test_webhooks.py`, `tests/unit/test_config.py`.
-- **Known limits:** local Redis has no TLS (loopback-only); production Redis
-  must use `rediss://` on a private network (Phase 17); one queue for all task
-  classes; API rate limiting is implemented in Phase 15 (section 2.10) and
-  investigation transitions write audit events (section 2.11), but there are
-  no per-tenant task quotas and no automatic audit-log retention yet.
+- **Known limits:** Redis has no TLS (loopback locally, internal Docker
+  network in production Compose); `rediss://` on a private network is
+  **Planned** for cross-host deployments; one queue for all task classes; API
+  rate limiting is implemented in Phase 15 (section 2.10) and investigation
+  transitions write audit events (section 2.11), but there are no per-tenant
+  task quotas and no automatic audit-log retention yet.
 
 ## 2.9 Frontend and CSRF protection (implemented — Phase 12)
 
@@ -610,9 +613,13 @@ policy, and cannot be forged without `SECRET_KEY`. See
 - The dev server proxies `/api` and `/health` to the backend so the browser
   stays same-origin. Separate-origin deployments must set
   `CORS_ALLOW_ORIGINS` and build with `VITE_API_BASE_URL`.
-- **Planned (Phase 17):** static hosting for `frontend/dist` with a restrictive
-  `Content-Security-Policy` and the same defensive headers as the API; the API
-  already sends its own CSP and headers.
+- **Implemented (Phase 17):** `frontend/Dockerfile` builds `dist/` with
+  `npm ci` and serves it from `nginxinc/nginx-unprivileged:1.27-alpine` with
+  `frontend/nginx.conf`: restrictive CSP (`default-src 'self'` etc.), nosniff,
+  frame-deny, referrer/permissions/COOP headers, `server_tokens off`, upload
+  cap `1m`, same-origin `/api` and `/health*` proxy and `/metrics` blocked
+  with `404`. The API sends its own CSP and headers. External TLS/HSTS
+  termination remains **Planned** at the hosting layer.
 
 ### Tests
 
@@ -636,7 +643,9 @@ policy, and cannot be forged without `SECRET_KEY`. See
   completed by the real worker, viewer read-only controls, sign-out and empty
   `localStorage`/`sessionStorage`. Tests authenticate with seeded server-side
   sessions only (no production bypass) and never call live GitHub. Production
-  static-hosting CSP/headers remain **Planned** (Phase 17).
+  static-hosting CSP/headers are implemented in Phase 17 (`frontend/nginx.conf`);
+  a Playwright smoke check of the production-style Compose frontend verified
+  the login page renders without CSP/page errors.
 
 ## 2.10 Rate limiting and abuse limits (implemented — Phase 15)
 
@@ -832,12 +841,75 @@ header propagation and task context binding/fallback),
 metrics), `tests/unit/test_config.py` (metrics settings validation without
 echoing tokens).
 
+### 2.13 Deployment and container hardening (implemented — Phase 17)
+
+Implementation assets and the full verified record are in
+`docs/deployment/README.md` and `docs/deployment/RUNBOOK.md`.
+
+- **Images** (`backend/Dockerfile`, `frontend/Dockerfile`, `.dockerignore`):
+  multi-stage builds; backend dependencies installed from `uv.lock`
+  (`uv sync --frozen --no-dev --extra s3`) with no build tools in runtime;
+  frontend built with `npm ci` from `package-lock.json`; backend runtime uid
+  `10001` (`cifi`), frontend `nginxinc/nginx-unprivileged:1.27-alpine` uid
+  `101`; `.env*` files are excluded from build contexts; uvicorn runs with
+  `--no-proxy-headers` so client-IP trust stays controlled by application
+  settings.
+- **Production Compose** (`docker-compose.prod.yml`):
+  `migrate` (owner) -> `db-init` (grants) -> `api`/`worker`/`beat`
+  (`cifi_app`) -> `frontend`. App services use `read_only: true`, `tmpfs /tmp`
+  (plus nginx cache tmpfs), `cap_drop: [ALL]`, `no-new-privileges:true`; no
+  privileged mode, Docker socket or host bind mounts. Only `frontend` is
+  published, on loopback `127.0.0.1:8080`; PostgreSQL/Redis have no published
+  ports and sit on an internal bridge network with `no-new-privileges:true`.
+  Environment comes from `.env.production` (default, mode `600`, git-ignored);
+  owner DB password is only passed to `postgres`/`migrate`/`db-init`.
+- **Static frontend origin** (`frontend/nginx.conf`): unprivileged nginx on
+  port `8080`, `server_tokens off`, `client_max_body_size 1m`, same-origin
+  `/api` and `/health` reverse proxy, `location = /metrics { return 404; }`,
+  and security headers including CSP `default-src 'self'; base-uri 'self';
+  object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src
+  'self'; style-src 'self'; img-src 'self' data:
+  https://avatars.githubusercontent.com; connect-src 'self'; font-src 'self'`.
+  HSTS is expected at the external TLS terminator, not on plain HTTP between
+  proxy and nginx.
+- **TLS/ingress (external, not provisioned here):** documented reference
+  topology expects a TLS proxy/load balancer in front of loopback `8080`, HTTP
+  redirected to HTTPS, `X-Forwarded-Proto https`, `/metrics` blocked publicly,
+  and `RATE_LIMIT_TRUSTED_PROXY_HOPS=1` for the bundled nginx (increase only
+  for additional trusted proxies). Public deployment/TLS certificates and real
+  GitHub OAuth/App credentials were not available locally.
+- **Database least privilege:** runtime `cifi_app` has DML only;
+  `audit_logs` UPDATE/DELETE/TRUNCATE and `alembic_version` writes are revoked;
+  `CREATE` on `public` is revoked. See section 4.
+- **Not implemented / remaining limits (labelled Planned):** Trivy/SBOM/image
+  signing and digest pinning (Phase 18 CI); hardening official PostgreSQL/Redis
+  containers with read-only rootfs/`cap_drop`; TLS to PostgreSQL/Redis;
+  Docker/orchestrator secret manager; encrypted offsite backup automation;
+  multi-host deployment/autoscaling; centralized log shipping, worker metrics
+  endpoint, tracing/alerting and Prometheus/Grafana stack; real S3 bucket
+  testing; Playwright E2E against the production-style stack; live GitHub
+  webhook -> worker -> report on this stack.
+
+**Verified (2026-12-26):** Compose config/build/up; all six long-running
+services healthy/up; migrations head `8b6f4c2a91d3`; runtime privilege probes;
+container `docker inspect` for users/read-only/cap_drop/no-new-privileges/no
+socket/no bind mounts; frontend CSP headers and `/metrics` 404; API proxy;
+metrics bearer-token enforcement and no-store; `log_data` writable by uid
+`10001`; `pg_dump`/restore drill (21 tables); Playwright smoke of the built SPA
+(no page/CSP errors). **Not verified:** Trivy/Docker Scout scan (tool unavailable
+/ needs Docker ID login), public TLS termination, external ingress, live
+GitHub flows.
+
+**Tests:** `backend/tests/unit/test_deployment_config.py` (static invariants
+for Dockerfiles, nginx, Compose hardening/ports/runtime role, SQL grants,
+`.env.example`, deployment docs).
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |
 |---|---|
 | Security headers | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin` |
-| CSP | `default-src 'none'; frame-ancestors 'none'` on API responses; docs pages excluded. Static SPA hosting CSP is **Planned** (Phase 17) |
+| CSP | `default-src 'none'; frame-ancestors 'none'` on API responses; docs pages excluded. Production frontend nginx sets a restrictive `default-src 'self'` CSP and blocks `/metrics` (Phase 17) |
 | HSTS | `max-age=63072000; includeSubDomains` when `ENVIRONMENT=production` |
 | CORS | Deny-by-default; explicit origin allowlist via `CORS_ALLOW_ORIGINS`; `*` rejected at startup because credentials are allowed |
 | Request IDs | `X-Request-ID` accepted only if `[A-Za-z0-9._-]{1,64}`, otherwise generated; echoed on all responses including 404/413; attached to log records via `ContextVar` and propagated to Celery task headers |
@@ -860,26 +932,35 @@ echoing tokens).
 - Session and OAuth-state tokens stored only as SHA-256 hashes.
 - `audit_logs` is append-only by application behaviour (insert-only helper, no
   update/delete API); raw logs/tokens/secrets are excluded from its bounded
-  context. Database-level append-only grants and retention purge are **Planned**
-  (post-Phase-15 hardening / Phase 17 least-privilege role).
+  context. Phase 17 adds database-role enforcement for the runtime role:
+  `infrastructure/postgres/init-runtime-role.sql` grants `cifi_app` DML only
+  and revokes UPDATE/DELETE/TRUNCATE on `audit_logs`, INSERT/UPDATE/DELETE/
+  TRUNCATE on `alembic_version`, and `CREATE` on schema `public`. Verified
+  with privilege probes against the Compose stack. Remaining gap: the
+  owner/migration role (`POSTGRES_USER`) still owns the table and could alter
+  it; audit-log retention/purge is **Planned**.
 - Evidence excerpts in PostgreSQL are bounded (<=500 chars), control-stripped
   and derived from redacted stored-log excerpts; reviewed in Phase 15 —
   retention follows the report/run lifecycle (no separate TTL yet).
-- PostgreSQL runs in Docker bound to `127.0.0.1:5432` for local development.
-- **Planned (Phase 17):** separate least-privilege runtime DB role vs migration
-  role; TLS to PostgreSQL; encrypted backups.
+- Local development: PostgreSQL runs in Docker bound to `127.0.0.1:5432`.
+  Production Compose: PostgreSQL publishes no host ports, uses the owner role
+  only for `migrate`/`db-init`, and the API/worker/beat connect as the
+  least-privilege `cifi_app` role.
+- **Planned:** TLS to PostgreSQL/Redis, encrypted offsite backup automation,
+  hardening the official PostgreSQL/Redis containers (read-only rootfs/cap
+  drop), and a secret manager instead of a host `0600` env file.
 
 ## 5. Planned controls (not implemented yet)
 
 | Area | Control | Phase |
 |---|---|---|
-| Audit/evidence retention | Automatic audit-log retention/purge and DB-level append-only grants; optional separate evidence TTL | Post-15 / 17 |
-| Log/metrics retention | Centralized log shipping/retention, worker HTTP metrics endpoint, distributed tracing/error-tracking SDK; restrict `/metrics` at ingress/network | 17+ |
-| Abuse quotas | Per-tenant task quotas and edge/WAF DDoS protection; trusted-proxy hops must match the deployment topology | Post-15 / 17 |
-| Frontend hosting | Static SPA serving with restrictive CSP and security headers | 17 |
+| Audit/evidence retention | Automatic audit-log retention/purge; owner/migration role still owns `audit_logs` (runtime-role append-only grants are implemented in Phase 17); optional separate evidence TTL | Post-15 / 17+ |
+| Log/metrics retention | Centralized log shipping/retention, worker HTTP metrics endpoint, distributed tracing/error-tracking SDK; frontend nginx blocks `/metrics` and production Compose publishes only frontend loopback port — external TLS proxy/WAF and network policy still needed | 17+ |
+| Abuse quotas | Per-tenant task quotas and edge/WAF DDoS protection; `RATE_LIMIT_TRUSTED_PROXY_HOPS` must match the deployed proxy chain (Compose sets `1` for bundled nginx) | Post-15 / 17+ |
+| Frontend hosting | **Implemented Phase 17:** unprivileged nginx static SPA with restrictive CSP/security headers and `/metrics` 404; external TLS terminator not provisioned here | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
-| Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
-| CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Dependabot, pinned Actions | 18 |
+| Containers | **Implemented Phase 17:** app containers non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, internal databases, least-privilege runtime DB role. **Planned:** Trivy/SBOM/signing, digest pinning, PostgreSQL/Redis container hardening, TLS to datastores, secret manager, encrypted offsite backups | 17 / 18 |
+| CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans, Dependabot, pinned Actions | 18 |
 
 ## 6. Verification commands
 
@@ -921,6 +1002,24 @@ uv run pytest tests/unit/test_logging.py tests/unit/test_metrics.py \
   tests/integration/test_observability_api.py \
   tests/unit/test_orchestration.py tests/unit/test_config.py -q
 ```
+
+Phase 17 static deployment invariants and runtime checks:
+
+```bash
+cd backend
+uv run pytest tests/unit/test_deployment_config.py -q
+
+# From the repo root (requires Docker; use a disposable production-like env file)
+docker compose --env-file .env.production -f docker-compose.prod.yml config
+docker compose --env-file .env.production -f docker-compose.prod.yml build
+docker compose --env-file .env.production -f docker-compose.prod.yml up -d
+docker compose --env-file .env.production -f docker-compose.prod.yml ps
+curl -fsS http://127.0.0.1:8080/health/ready
+```
+
+Accurate runtime results and remaining gaps are recorded in
+`docs/deployment/README.md` (Trivy/Docker Scout scanning not run; external TLS
+proxy not provisioned; Docker config inspect verified container hardening).
 
 Rate limiting uses Redis automatically when `REDIS_URL` is set in the
 backend environment (production always sets it). Without it the bounded

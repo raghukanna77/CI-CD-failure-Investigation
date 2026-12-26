@@ -23,8 +23,8 @@ Last updated: 2026-12-26
 | 14 | Testing & quality engineering | **Complete** |
 | 15 | Security hardening | **Complete** (continuous) |
 | 16 | Observability & reliability | **Complete** |
-| 17 | Dockerization & deployment | Next |
-| 18 | CI/CD | Not started |
+| 17 | Dockerization & deployment | **Complete** |
+| 18 | CI/CD | Next |
 | 19 | Final integration & validation | Not started |
 | 20 | Documentation & repository quality | In progress |
 | 21 | Git & GitHub management | In progress |
@@ -1430,43 +1430,207 @@ frontend:
 - Live GitHub OAuth/App/webhook -> worker E2E, deployment (Phase 17), CI/CD
   (Phase 18) remain.
 
+## Phase 17 - Dockerization & deployment (complete)
+
+### Why / what / how
+
+- **Backend image** (`backend/Dockerfile`, `backend/.dockerignore`): one
+  multi-stage image shared by API, worker, Beat and the migration job. The
+  builder installs locked runtime dependencies from `uv.lock`
+  (`uv sync --frozen --no-dev --extra s3 --no-install-project`, including
+  explicit `packaging>=24,<27` which was already locked for pytest) and copies
+  only `app/`, `alembic/` and `alembic.ini`; the runtime is
+  `python:3.13-slim-bookworm` with uid/gid `10001`, no build tools, no `.env`
+  files, `PYTHONDONTWRITEBYTECODE=1`, `HOME=/tmp` and a pre-created writable
+  `/var/lib/cifi/logs` directory. Uvicorn runs with `--no-proxy-headers` so
+  client-IP trust stays governed by `RATE_LIMIT_TRUSTED_PROXY_HOPS`.
+- **Frontend image** (`frontend/Dockerfile`, `frontend/.dockerignore`,
+  `frontend/nginx.conf`): Node 24 builds the Vite SPA with `npm ci`; the
+  runtime is `nginxinc/nginx-unprivileged:1.27-alpine` (uid `101`, port
+  `8080`) serving `dist/` and proxying `/api/` and `/health*` to `api:8000` for
+  a same-origin deployment. `server_tokens off`, `client_max_body_size 1m`,
+  SPA fallback and long-lived `/assets/` caching; CSP
+  `default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors
+  'none'; form-action 'self'; script-src 'self'; style-src 'self'; img-src
+  'self' data: https://avatars.githubusercontent.com; connect-src 'self';
+  font-src 'self'` plus nosniff/frame-deny/referrer/permissions/COOP headers;
+  `/metrics` always returns `404`. HSTS is expected at the external TLS
+  terminator, not on plain HTTP inside the host.
+- **Production Compose** (`docker-compose.prod.yml`): `postgres` and `redis`
+  (internal-only, no published ports, healthchecks, `no-new-privileges`),
+  one-shot `migrate` (`alembic upgrade head` as the schema owner) and
+  `db-init` (runs the grant SQL via `psql --host postgres`), then `api`,
+  `worker` (queue `investigations`), `beat` (schedule on tmpfs) and `frontend`
+  (published only on `127.0.0.1:${FRONTEND_PORT:-8080}`). Long-running app
+  services use the `x-hardening` anchor: `read_only: true`, `tmpfs: [/tmp]`,
+  `cap_drop: [ALL]`, `no-new-privileges:true`; frontend adds a writable
+  `/var/cache/nginx` tmpfs. No privileged mode, Docker socket or host bind
+  mounts. Service environment defaults to `.env.production` (override with
+  `APP_ENV_FILE`); owner/runtime DB passwords are blanked for services that do
+  not need them, and Compose injects `DATABASE_URL` for `APP_DB_USER` plus
+  `REDIS_URL` for API/worker/beat. Production defaults are explicit
+  (`ENVIRONMENT=production`, `ORCHESTRATION_BACKEND=celery`,
+  `RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_TRUSTED_PROXY_HOPS=1`, metrics
+  disabled unless token configured).
+- **Least-privilege runtime role**
+  (`infrastructure/postgres/init-runtime-role.sql`): idempotently creates/
+  updates `APP_DB_USER`, grants `CONNECT`, schema `USAGE` and table/sequence
+  DML only, revokes `CREATE` on `public`, revokes `alembic_version` writes and
+  `audit_logs` UPDATE/DELETE/TRUNCATE. Runtime services connect as
+  `cifi_app`; only `migrate`/`db-init` use the owner role.
+- **Deployment docs/config**: `docs/deployment/README.md` (topology,
+  configuration, TLS/reverse-proxy/ingress example and `/metrics` restrictions,
+  health/readiness/metrics, backup/restore, implemented vs **Planned**
+  controls, verification record) and `docs/deployment/RUNBOOK.md` (deploy/
+  update/rollback, backup/restore drill, Redis loss and PostgreSQL outage,
+  secret rotation, logs/metrics, worker scaling, incident checklist).
+  `.env.example` documents `APP_DB_USER`/`APP_DB_PASSWORD`, production
+  overrides and `FRONTEND_PORT`. README/architecture overview/changelog
+  updated; threat model v1.13 (T18 implemented with residual gaps; T06/T07/
+  T12/T15 updated) and security architecture v1.12 (new §2.13).
+- **Alternatives/decisions**: kept a single backend image (same code/deps for
+  API/worker/beat/migrate, fewer artifacts) instead of four images; chose
+  unprivileged nginx to serve the SPA and proxy same-origin API rather than
+  shipping nginx inside the API image; kept host `.env.production` (`0600`) as
+  the baseline secret delivery because no secret manager is provisioned
+  (Docker/orchestrator secrets **Planned**); single-host Compose reference
+  instead of Kubernetes/ECS (multi-host **Planned**); preserved local
+  `docker-compose.yml` unchanged. A public host, TLS certificate, real GitHub
+  credentials and Trivy were unavailable locally, so no public deployment was
+  performed and image vulnerability scanning is tracked for Phase 18 CI.
+
+### Implemented files
+
+- `backend/Dockerfile`, `backend/.dockerignore`, `frontend/Dockerfile`,
+  `frontend/.dockerignore`, `frontend/nginx.conf`,
+  `docker-compose.prod.yml`, `infrastructure/postgres/init-runtime-role.sql`.
+- `backend/pyproject.toml`, `backend/uv.lock` (explicit `packaging`).
+- `backend/tests/unit/test_deployment_config.py` (8 static invariant tests).
+- `docs/deployment/README.md`, `docs/deployment/RUNBOOK.md`.
+- Updates to `.env.example`, `README.md`, `CHANGELOG.md`,
+  `docs/architecture/overview.md`, `docs/security/THREAT_MODEL.md`,
+  `docs/security/SECURITY_ARCHITECTURE.md`, `DEVELOPMENT_PROGRESS.md`.
+
+### Verification (actually run)
+
+```text
+backend (with .env sourced and TEST_DATABASE_URL -> cifi_test):
+  uv run ruff format --check app tests scripts   143 files already formatted
+  uv run ruff check app tests scripts            All checks passed!
+  uv run mypy app                                Success: no issues found in 94 source files
+  uv run pytest -o addopts="" -q                 552 passed, 1 warning in 36.42s
+                                                 (known Starlette httpx deprecation warning)
+  uv lock --check                                resolved 69 packages (lock consistent)
+  uv run alembic check                           No new upgrade operations detected.
+  uv run --with pip-audit pip-audit              No known vulnerabilities found
+  uvx bandit -q -r app                           clean
+
+frontend:
+  npm run typecheck                              clean (app + E2E tsconfig)
+  npm run lint                                   clean
+  npm test                                       3 files, 12 tests passed in 1.34s
+  npm run build                                  succeeded (45 modules; JS 307.36 kB, CSS 14.85 kB)
+  npm audit --audit-level=high                   found 0 vulnerabilities
+  npm run test:e2e                               4 passed (6.8s)
+    ✓ unauthenticated visitors are sent to the GitHub login entry point
+    ✓ developer monitors, reads a run report and hostile log text stays text
+    ✓ developer queues an investigation completed by a real Celery worker
+    ✓ viewer sees read-only controls, can read a report and can sign out
+
+production-style Compose (temporary fake env file, torn down with -v afterwards):
+  compose --env-file .env.production -f docker-compose.prod.yml config  OK
+  compose --env-file .env.production -f docker-compose.prod.yml build   OK (all 5 app images)
+  compose --env-file .env.production -f docker-compose.prod.yml up -d   OK
+  compose ... ps: postgres/redis/api/worker/frontend healthy, beat up   OK
+  migrate exit 0 (5 migrations to 8b6f4c2a91d3), db-init exit 0         OK
+  runtime role privilege probes:
+    audit_logs cifi_app SELECT/INSERT/UPDATE/DELETE/TRUNCATE = t/t/f/f/f
+    audit_logs UPDATE probe -> permission denied
+    alembic_version SELECT/INSERT/UPDATE = t/f/f
+    public CREATE = f; CREATE TABLE probe -> permission denied
+    organizations DML = t/t/t/t
+  curl frontend /: 200; CSP + security headers present
+  curl frontend /health: 200 JSON; /health/ready: 200 JSON database true
+  curl frontend /api/v1/auth/me: 401 JSON envelope (proxy works)
+  curl frontend /metrics: 404
+  api /metrics direct: no token 401 Bearer; wrong token 401 Bearer;
+    good token 200 Prometheus text, Cache-Control no-store, token not in body
+  docker inspect: api/worker/beat uid 10001, frontend uid 101,
+    read_only_rootfs true, cap_drop [ALL], privileged false,
+    no-new-privileges true, no bind mounts, no docker.sock; only frontend port published
+  log_data volume writable by uid 10001 in worker
+  pg_dump + restore into scratch DB: 21 tables, alembic head 8b6f4c2a91d3 OK
+  Playwright smoke of built SPA on :18080: HTTP 200, login page renders,
+    "Sign in with GitHub" present, no page errors/CSP violations
+    (one expected 401 from unauthenticated /api/v1/auth/me)
+  Trivy / Docker Scout scan: NOT RUN (Trivy not installed; Docker Scout needs Docker ID login)
+```
+
+### Not done in Phase 17 (tracked)
+
+- No public deployment/TLS certificate/DNS or external ingress proxy was
+  provisioned; live GitHub OAuth/App/webhook -> worker -> report on the
+  production stack has not been exercised (no real credentials).
+- Image vulnerability scanning (Trivy/SBOM/signing), digest pinning and
+  automated rebuilds are **Planned for Phase 18 CI**; base images are
+  version-pinned tags, not digests.
+- PostgreSQL and Redis use official images with default users and without
+  read-only rootfs/`cap_drop`; hardening them, TLS to PostgreSQL/Redis, and a
+  secret manager instead of `.env.production` are **Planned**.
+- Backup automation (encrypted offsite copies), centralized log shipping,
+  worker metrics endpoint, tracing/alerting, Prometheus/Grafana, monitoring
+  stack and real S3/MinIO integration are **Planned**.
+- Multi-host deployment, autoscaling, rolling zero-downtime deploys and
+  Kubernetes/ECS manifests are **Planned**; the stack is a single-host
+  reference with a shared `log_data` volume.
+- Playwright E2E runs against the isolated local seeded stack, not the
+  production Compose stack, and is not wired into CI until Phase 18.
+
 ## Security integration
 
 ### Threat model
 
-`docs/security/THREAT_MODEL.md`: 23 threats, 9 trust boundaries, risk register
-(v1.12, through Phase 16).
+`docs/security/THREAT_MODEL.md`: 24 threats, 9 trust boundaries, risk register
+(v1.13, through Phase 17).
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T06
 (backend ANSI/control stripping, bounded evidence, React text rendering and
-URL allowlists; static-hosting CSP planned Phase 17), T08 (secret leakage via
-logs/errors), T09 (tenant isolation across org/member/repo/run/job/log/
-investigation/queue/status endpoints), T10 (pattern-based log secret redaction
-before storage; evidence messages use redacted bounded excerpts), T11 (tokens
-never exposed; frontend never stores auth data), T12 (health payload
-disclosure), T13 (ingestion/parser/classifier/comparison/evidence bounds plus
-worker time limits, retry bounds, stale recovery and batched purge), T16 (SQL
-injection by construction), T21 (per-session HMAC CSRF header required on
-cookie-authenticated mutations; frontend memory-only token), T22 (installation
-hijacking), T23 (broker/task-input hardening: JSON-only broker, no result
-backend, loopback password-protected Redis, durable job row required before a
-worker task can act, no secrets/exception details in job errors);
-T07 implemented (append-only `audit_logs` rows committed atomically for auth,
-membership, repository monitoring, GitHub installation, workflow/log and
-investigation transitions; worker/recovery events have system actor; admin-only
-tenant-scoped audit read endpoint; no update/delete route; audit retention and
-DB-level grants remain gaps), T14 mitigated by design (no archive extraction;
-local storage path guards), T15 implemented with residual gaps (per-IP
-fixed-window Redis-backed rate limits on auth/webhook/mutation/read buckets
-with bounded in-process fallback + body caps + webhook HMAC + post-commit queue
-handoff; no edge/WAF or per-tenant quotas), T18 planned (Phase 17), T19
-partial (deterministic parser/classifier/comparison/evidence/hypotheses treat
-log text as data; hypothesis descriptions never echo excerpts; LLM adapter not
-built), T24 implemented with residual limits (structured logs redact/bound
-fields and secret shapes; `/metrics` disabled by default in production and
-bearer-token protected when enabled; bounded metric labels/cardinality;
-validated task request-id correlation; no log shipping/worker metrics endpoint
-yet and `/metrics` needs ingress restriction).
+URL allowlists; nginx static-hosting CSP/security headers and `/metrics` 404
+implemented Phase 17), T08 (secret leakage via logs/errors), T09 (tenant
+isolation across org/member/repo/run/job/log/investigation/queue/status
+endpoints), T10 (pattern-based log secret redaction before storage; evidence
+messages use redacted bounded excerpts), T11 (tokens never exposed; frontend
+never stores auth data), T12 (health payload disclosure; metrics disabled by
+default in production with bearer token when enabled, frontend nginx denies
+`/metrics`, only frontend loopback port published), T13 (ingestion/parser/
+classifier/comparison/evidence bounds plus worker time limits, retry bounds,
+stale recovery and batched purge), T16 (SQL injection by construction), T21
+(per-session HMAC CSRF header required on cookie-authenticated mutations;
+frontend memory-only token), T22 (installation hijacking), T23
+(broker/task-input hardening: JSON-only broker, no result backend, loopback/
+internal password-protected Redis, durable job row required before a worker
+task can act, no secrets/exception details in job errors), T24 (structured
+redacted logs, bounded metrics labels/cardinality, validated task correlation,
+production-protected `/metrics`), T07 (append-only `audit_logs` rows committed
+atomically for auth, membership, repository monitoring, GitHub installation,
+workflow/log and investigation transitions; worker/recovery events have system
+actor; admin-only tenant-scoped audit read endpoint; no update/delete route;
+runtime DB role has `audit_logs` UPDATE/DELETE/TRUNCATE revoked and
+`alembic_version` writes revoked; retention/purge and owner-role immutability
+remain gaps), T14 mitigated by design (no archive extraction; local storage
+path guards), T15 implemented with residual gaps (per-IP fixed-window
+Redis-backed rate limits on auth/webhook/mutation/read buckets with bounded
+in-process fallback + body caps + webhook HMAC + post-commit queue handoff;
+production Compose sets `RATE_LIMIT_TRUSTED_PROXY_HOPS=1` for bundled nginx;
+no edge/WAF or per-tenant quotas), T17 partial (lockfiles, `pip-audit`,
+`npm audit`; Trivy/image scanning/Dependabot/pinned-Actions/CI planned Phase
+18), T18 implemented with residual gaps (multi-stage non-root images,
+read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, no socket/bind mounts,
+internal-only Postgres/Redis, least-privilege runtime DB role, frontend CSP;
+Trivy/digest pinning, PostgreSQL/Redis container hardening, TLS to datastores,
+secret manager, offsite backups planned), T19 partial (deterministic
+parser/classifier/comparison/evidence/hypotheses treat log text as data;
+hypothesis descriptions never echo excerpts; LLM adapter not built).
 
 ### Baseline scans
 
@@ -1482,6 +1646,11 @@ $ (cd frontend && npm audit --audit-level=high)
 found 0 vulnerabilities
 ```
 
+Container image scanning (Trivy/SBOM/signing) is not run yet: `trivy` is not
+installed locally and Docker Scout requires Docker ID login; tracked for Phase
+18 CI. Container hardening was verified with `docker inspect`, HTTP probes and
+database privilege probes (see `docs/deployment/README.md`).
+
 ## Known issues
 
 1. **Starlette deprecation warning** during tests:
@@ -1489,48 +1658,51 @@ found 0 vulnerabilities
    Comes from the installed FastAPI/Starlette combination, not project code.
 2. `gh` CLI is missing; only needed for GitHub App setup.
 3. Home-directory git repo contains this project as an untracked directory.
-4. `docker-compose.yml` defines PostgreSQL and Redis; worker/beat processes
-   must be started separately (`celery -A app.orchestration.celery_app:celery_app
-   worker|beat`) and are not yet containerized (Phase 17).
-5. `pytest` collection of DB tests requires `TEST_DATABASE_URL`; without it
+4. `pytest` collection of DB tests requires `TEST_DATABASE_URL`; without it
    those tests are skipped (by design).
-6. The frontend requires Node 24/npm 11 locally; production static hosting and
-   its CSP/security headers are not configured until Phase 17. Playwright E2E
-   runs locally with `npm run test:e2e` (requires Compose PostgreSQL/Redis and
-   Playwright Chromium).
+5. The frontend requires Node 24/npm 11 locally. Playwright E2E runs locally
+   with `npm run test:e2e` (requires Compose PostgreSQL/Redis and Playwright
+   Chromium).
+6. Production deployment was verified with a temporary fake `.env.production`
+   and torn down afterwards; no public host/TLS certificate or real GitHub
+   OAuth/App credentials exist locally, so live GitHub webhook -> worker ->
+   report on the production stack has not been exercised.
+7. `docker-compose.prod.yml` base images are version-pinned tags but not
+   digest-pinned; image vulnerability scanning/signing is planned for Phase 18
+   CI (no local Trivy; Docker Scout needs a Docker ID login).
 
 ## Technical debt
 
 | Item | Why acceptable now | When |
 |---|---|---|
-| No backend `Dockerfile` | App runs from uv locally | Phase 17 |
-| No CI workflow | Workflows arrive with Docker/CI phase | Phase 18 |
+| No CI workflow | Workflows arrive with the CI/CD phase | Phase 18 |
 | No `import-linter` boundary enforcement | Modules still small | Phase 12+ |
-| Rate limits are per-IP; no edge/WAF or per-tenant task quota | Auth/webhook/mutation/read buckets are covered by Redis-backed per-IP limits with in-process fallback; NAT clients share budgets and authenticated members can still enqueue bounded work up to the request rate | Phase 17 deployment / post-15 |
-| Audit logs have no automated retention/purge or DB-level append-only grant | Rows are insert-only by application behaviour, tenant-scoped for admin reads, and bounded/sanitised; a compromised runtime DB role could still edit rows until least-privilege grants are added | Post-15 / Phase 17 |
-| No centralized log shipping/retention, tracing or error-tracking SDK | Structured/redacted logs go to stdout with `request_id` correlation; aggregation/retention depends on the deployment log platform. No OpenTelemetry/Sentry collector or credentials exist locally | Phase 17+ |
-| Metrics are per process; no worker HTTP metrics endpoint | API `/metrics` is bounded and production-protected; Celery worker outcomes are visible via correlated structured logs (and the API-process metric for inline runs) | Phase 17+ |
-| `/metrics` is not covered by `/api/v1` rate limits | Disabled by default in production and bearer-token protected when enabled; must be restricted at ingress/network | Phase 17 |
+| Rate limits are per-IP; no edge/WAF or per-tenant task quota | Auth/webhook/mutation/read buckets are covered by Redis-backed per-IP limits with in-process fallback; production nginx hop is configured; NAT clients share budgets and authenticated members can still enqueue bounded work up to the request rate | Post-15 / deployment hardening |
+| Audit logs have no automated retention/purge; owner role can alter rows | Rows are insert-only by application behaviour, tenant-scoped for admin reads, bounded/sanitised, and the `cifi_app` runtime DB role has UPDATE/DELETE/TRUNCATE revoked; the migration/owner role still owns the table and purge is not scheduled | Post-15 / continuous |
+| No centralized log shipping/retention, tracing or error-tracking SDK | Structured/redacted logs go to stdout with `request_id` correlation; aggregation/retention depends on the deployment log platform. No OpenTelemetry/Sentry collector or credentials exist locally | Deployment platform |
+| Metrics are per process; no worker HTTP metrics endpoint | API `/metrics` is bounded and production-protected; Celery worker outcomes are visible via correlated structured logs (and the API-process metric for inline runs) | Future |
+| `/metrics` is not covered by `/api/v1` rate limits | Disabled by default in production and bearer-token protected when enabled; frontend nginx returns 404 and only frontend loopback port is published; external TLS proxy/ingress must also block it | Deployment/ingress |
 | Webhook metadata ingestion is synchronous | Investigation execution is handed off to the queue after commit in Celery mode; per-IP webhook rate limit bounds request bursts | Continuous |
-| Installation token cache is per process | Each API/worker process mints its own token; acceptable at current scale | Phase 17 |
-| S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
+| Installation token cache is per process | Each API/worker process mints its own token; acceptable at current scale | Multi-host scaling |
+| S3 adapter tested with a fake client only | No live object-storage credentials/service locally; image includes S3 extra and production Compose shares `log_data` volume for single-host | Staging/multi-host |
 | Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
 | Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request; evidence excerpts are persisted from parsed signals | Continuous, documented |
 | Evidence excerpts stored in PostgreSQL | **Phase 15 review:** bounded (<=500 chars), control-stripped, built only from redacted stored-log excerpts, tenant-scoped via report access; retention follows report/run lifecycle (no separate evidence TTL yet) | Continuous, documented |
 | Optional LLM explanation adapter not built | Deterministic engine is fully functional; no LLM dependency/credential needed | Opt-in future |
 | Historical comparison parses baseline logs within a worker attempt | Bounded to 3 baselines x 50 jobs x 20 logs; subject to task soft/hard time limits | Continuous, documented |
-| Inline synchronous investigate endpoint remains | Manual fallback for local development; production requires `ORCHESTRATION_BACKEND=celery` | Continuous, documented |
-| Live GitHub webhook -> worker -> report not run end to end | Integration tests use fake HTTP transports; Playwright E2E verifies a seeded queued investigation completed by a real Celery worker on isolated Redis | Phase 17 staging |
-| Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
-| Browser E2E not yet wired into CI | Playwright suite passes locally against an isolated seeded stack; CI workflow arrives in Phase 18 | Phase 18 |
-| Frontend served only by Vite dev/preview locally | Production static hosting with CSP/security headers belongs to deployment wiring | Phase 17 |
+| Inline synchronous investigate endpoint remains | Manual fallback for local development; production requires `ORCHESTRATION_BACKEND=celery` (Compose sets it) | Continuous, documented |
+| Live GitHub webhook -> worker -> report not run end to end | Integration tests use fake HTTP transports; Playwright E2E verifies a seeded queued investigation completed by a real Celery worker on isolated Redis; real credentials unavailable | Staging |
+| Local log storage is single-host only | Shared `log_data` volume between API/worker on one host; multi-host requires S3 or shared volume | Multi-host |
+| Browser E2E not yet wired into CI; not run against production Compose stack | Local Playwright suite passes against isolated seeded stack; production stack smoke-tested separately with Playwright | Phase 18 / continuous |
+| Image scanning, SBOM/signing, digest pinning not done; PostgreSQL/Redis containers not fully hardened; no TLS to datastores; no secret manager/offsite backup automation; no public TLS proxy/WAF | App containers are non-root/read-only/cap_drop ALL/no-new-privileges with internal datastores and least-privilege DB role; host `.env.production` is `0600`; no Trivy/Docker ID/secret manager/TLS cert/offsite storage credentials available locally | Phase 18 CI + production hardening |
 | API reference JSON examples are hand-written | OpenAPI snapshot and schema/path drift tests guard routes; examples mirror tested responses but are not separately schema-validated | Continuous |
 | No live GitHub execution of every curl example | OAuth/App credentials unavailable locally; routes/schemas are covered by integration tests with fakes | Staging |
 
 ## Outstanding decisions
 
-1. **Log storage backend** - **decided**: local filesystem for development,
-   S3-compatible object storage in production (`LOG_STORAGE_BACKEND=s3`).
+1. **Log storage backend** - **decided**: local filesystem for development and
+   single-host Compose (shared `log_data` volume), S3-compatible object storage
+   for multi-host production (`LOG_STORAGE_BACKEND=s3`).
 2. **Session/auth strategy** - **decided**: server-side opaque sessions
    (revocable, hashed at rest) + GitHub OAuth; GitHub user tokens encrypted at
    rest, never in browser storage.
@@ -1545,19 +1717,30 @@ found 0 vulnerabilities
    SPA; stateless per-session HMAC `X-CSRF-Token` header kept only in frontend
    module memory; `SameSite=Lax` remains defence in depth
    (`docs/adr/0005-frontend-and-csrf.md`).
+7. **Deployment topology** - **decided**: single-host Docker Compose reference
+   (`docker-compose.prod.yml`) with unprivileged nginx serving the SPA and
+   proxying the API, internal-only PostgreSQL/Redis, one-shot migrations and a
+   least-privilege `cifi_app` runtime role; external TLS terminates at a
+   proxy/ingress not provisioned here. Multi-host/Kubernetes, managed
+   datastores, secret manager, image digest pinning/scanning and offsite backup
+   automation remain planned.
 
 ## Next implementation task
 
-**Phase 17 - Dockerization & deployment**:
+**Phase 18 - CI/CD**:
 
-1. Add backend API, Celery worker and Beat Dockerfiles (non-root user,
-   read-only rootfs where practical, `cap_drop: ALL`, healthchecks, pinned
-   base images) and extend Compose with API/worker/beat/frontend services.
-2. Add production deployment wiring: static frontend serving with restrictive
-   CSP/security headers, reverse-proxy/ingress notes (including restricting
-   `/metrics`), environment/secret configuration, migration job, and
-   least-privilege PostgreSQL runtime role (audit append-only grants).
-3. Document deployment topology, health/readiness/metrics scraping, backup/
-   restore and operational runbooks; keep unimplemented controls labelled
-   **Planned**.
-4. Run full backend/frontend/E2E verification gates and record real outputs.
+1. Add GitHub Actions workflows for backend quality/security gates (ruff
+   format/check, mypy, pytest against a PostgreSQL service + Redis service,
+   Alembic migration/check, OpenAPI drift, pip-audit, Bandit/Semgrep/Gitleaks
+   as available), frontend gates (typecheck, lint, Vitest, build, npm audit),
+   and Playwright E2E with PostgreSQL/Redis services and Chromium.
+2. Add container builds with Trivy/SBOM/scanning, BuildKit caching and
+   digest/version policy; avoid requiring registry publishing credentials
+   unless provided.
+3. Add Dependabot/update automation, least-privilege `GITHUB_TOKEN`
+   permissions, pinned Actions by commit SHA, concurrency/cancellation and
+   artifact/trace uploads for failures; document branch protection and
+   required checks as **Planned** if repository admin rights are unavailable.
+4. Verify workflows locally where possible (syntax/actionlint if available,
+   equivalent local commands), keep secrets out of logs, and record real
+   results/gaps in docs.

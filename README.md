@@ -5,7 +5,7 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-16 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-17 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
@@ -14,12 +14,15 @@ diagnosis instead of a single guessed root cause.
 > CSRF protection, the API reference with a committed OpenAPI snapshot, a
 > Playwright browser E2E suite against an isolated seeded stack, security
 > hardening (fixed-window per-IP rate limiting backed by Redis with an
-> in-process fallback, and append-only audit events with an admin-only
-> tenant-scoped read endpoint), and observability (structured redacted JSON
-> logs, request/task correlation, bounded Prometheus metrics at `/metrics`
-> with production bearer-token protection) are implemented and tested.
-> Deployment wiring (Phase 17) and CI/CD (Phase 18) are not implemented yet.
-> See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> in-process fallback, append-only audit events with an admin-only
+> tenant-scoped read endpoint), observability (structured redacted JSON logs,
+> request/task correlation, bounded Prometheus metrics at `/metrics` with
+> production bearer-token protection), and production-style Docker Compose
+> deployment (non-root read-only app containers, unprivileged nginx SPA with
+> restrictive CSP, internal-only PostgreSQL/Redis, one-shot migrations and a
+> least-privilege runtime DB role) are implemented and tested. CI/CD
+> (Phase 18), final integration validation (Phase 19) and docs polish
+> (Phase 20) remain. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -69,8 +72,10 @@ ci-failure-investigator/
 │   ├── .env.example
 │   └── vite.config.ts      # dev proxy /api and /health -> :8000
 ├── docs/                   # architecture, database, API reference, security, ADRs
-├── infrastructure/         # deployment assets (later phases)
+├── infrastructure/         # PostgreSQL runtime-role init SQL
+├── docs/deployment/        # topology, proxy/TLS notes, runbook
 ├── docker-compose.yml      # local PostgreSQL + Redis
+├── docker-compose.prod.yml # production-style API/worker/beat/frontend stack
 └── .env.example
 ```
 
@@ -144,6 +149,29 @@ conclusion) only for repositories with monitoring enabled and non-suspended
 installations. Broker failure never fails a webhook; the durable job remains
 queued for recovery. Production requires `ORCHESTRATION_BACKEND=celery` and
 `REDIS_URL`; eager execution is rejected in production.
+
+### Production-style deployment (Phase 17)
+
+The single-host production reference stack lives in `docker-compose.prod.yml`:
+non-root read-only API/worker/beat containers, unprivileged nginx serving the
+built SPA with CSP/security headers and proxying `/api` and `/health`, internal
+PostgreSQL/Redis, one-shot migration + least-privilege runtime-role setup, and
+only the frontend published on `127.0.0.1:8080` for an external TLS proxy.
+Configuration uses a `0600` `.env.production` (start from `.env.example`).
+
+```bash
+cp .env.example .env.production && chmod 600 .env.production  # edit secrets/URLs
+docker compose --env-file .env.production -f docker-compose.prod.yml build
+docker compose --env-file .env.production -f docker-compose.prod.yml up -d
+docker compose --env-file .env.production -f docker-compose.prod.yml ps
+```
+
+See [docs/deployment/README.md](docs/deployment/README.md) for topology,
+configuration, TLS/ingress/`/metrics` notes, verified checks and remaining
+**Planned** controls, and
+[docs/deployment/RUNBOOK.md](docs/deployment/RUNBOOK.md) for backups, restores,
+rollback, secret rotation and incident procedures. No public host/TLS proxy was
+provisioned and CI/CD (Phase 18) is not wired yet.
 
 In a second terminal, start the frontend:
 
@@ -330,6 +358,7 @@ diagnostic service logs to `e2e/.tmp/` (both gitignored) on failure.
 ## Documentation
 
 - [API reference](docs/api/README.md) ([OpenAPI snapshot](docs/api/openapi.json))
+- [Deployment guide](docs/deployment/README.md) and [runbook](docs/deployment/RUNBOOK.md)
 - [Architecture overview](docs/architecture/overview.md)
 - [Database design proposal](docs/database/er-diagram.md)
 - [Architecture Decision Records](docs/adr/)

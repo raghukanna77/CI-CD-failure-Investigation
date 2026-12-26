@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1.7
+#
+# Frontend image: build the Vite SPA with Node, then serve the static bundle
+# with unprivileged nginx (uid 101, port 8080) which also reverse-proxies
+# /api and /health to the API service for a same-origin deployment.
+
+FROM node:24-alpine AS builder
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY . .
+
+# Same-origin deployment leaves this empty; set it only when the API is served
+# from a different origin (and update the CSP connect-src accordingly).
+ARG VITE_API_BASE_URL=""
+ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
+
+RUN npm run build
+
+FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+
+COPY --from=builder /app/dist /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+
+EXPOSE 8080
+
+# nginx-unprivileged runs as uid 101 and listens on 8080.
+CMD ["nginx", "-g", "daemon off;"]
