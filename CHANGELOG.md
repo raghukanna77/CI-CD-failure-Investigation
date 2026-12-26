@@ -396,3 +396,51 @@ versioning follows [Semantic Versioning](https://semver.org/).
   encrypted offsite backups still **Planned**), security architecture v1.12
   (new deployment/container hardening section and verification record).
 - No database migration required.
+
+### Phase 18 - CI/CD
+
+- GitHub Actions workflow (`.github/workflows/ci.yml`) with six checks:
+  `Workflow lint` (actionlint), `Backend checks` (PostgreSQL 16 + Redis 7
+  services, `uv sync --frozen --extra s3`, Ruff format/lint, mypy, Alembic
+  upgrade/check, OpenAPI drift diff, full pytest), `Frontend checks` (Node 24,
+  `npm ci`, typecheck, ESLint, Vitest, production build, `npm audit
+  --audit-level=high`), `Security scans` (Gitleaks over full history, Semgrep
+  `p/python`/`p/secrets`/`p/typescript`, Bandit 1.9.4, pip-audit 2.10.1),
+  `Container build and scan` (Buildx builds both images, Trivy CycloneDX SBOMs
+  uploaded for 14 days, Trivy fails on fixable HIGH/CRITICAL findings) and
+  `Playwright E2E` (isolated seeded `cifi_e2e` stack with a real Celery
+  worker; failure diagnostics exclude `.tmp/fixtures.json`).
+- Workflow security: least-privilege `permissions: contents: read`, no
+  `pull_request_target`, `persist-credentials: false` on every checkout,
+  concurrency groups cancelling superseded PR runs, all third-party Actions
+  pinned to full commit SHAs with version comments, scanner images pinned by
+  digest. Triggers: pushes/PRs to `main`, weekly Monday 03:17 UTC schedule and
+  `workflow_dispatch`. No repository secrets, registry pushes or signing.
+- `.github/dependabot.yml`: weekly grouped minor/patch updates for `uv`
+  (`/backend`), `npm` (`/frontend`), `github-actions` (`/`), Docker
+  (`/backend`, `/frontend`) and Docker Compose (`/`), max 5 open PRs each.
+- Security scan fixes: `.gitleaks.toml` (default ruleset plus a narrow
+  `AND`/line-scoped allowlist for the exact fake credential fixtures in
+  `backend/tests/unit/test_redaction.py` and historical
+  `frontend/e2e/run-e2e.mjs`); E2E runner now generates a random per-run
+  `SECRET_KEY`; `backend/scripts/seed_e2e.py` replaced dynamic f-string SQL
+  with validated/trusted `exec_driver_sql` (Semgrep 0 findings).
+- Image hardening to start the container gate clean: `backend/Dockerfile`
+  removes `pip` and its vendored packages from the runtime image;
+  `frontend/Dockerfile` moves to `nginxinc/nginx-unprivileged:1.30.6-alpine`,
+  removes unused nginx modules (`xslt`, `geoip`, `image-filter`, `njs`),
+  unpins nginx from the APK world file and applies Alpine upgrades at build
+  time (nginx 1.30.9), keeping `USER 101`. Trivy reports 0 fixable
+  HIGH/CRITICAL findings for both images.
+- Documentation: `docs/ci-cd/README.md` (jobs/required checks, pinned
+  versions/digests, supply-chain posture, Dependabot, branch protection and
+  continuous deployment explicitly **Planned**, local reproduction, verified
+  results); README, deployment guide, architecture overview, threat model
+  v1.14 (T17/T18 updated; signing/digest pinning/branch protection **Planned**)
+  and security architecture v1.13 updated.
+- Tests: `backend/tests/unit/test_ci_config.py` guards least-privilege
+  permissions, SHA-pinned Actions, required jobs/triggers, scanner digests,
+  fail-closed scan flags, gitleaks allowlist scope, Dependabot coverage and
+  documented **Planned** controls; Dockerfile invariants updated in
+  `backend/tests/unit/test_deployment_config.py`.
+- No database migration required.

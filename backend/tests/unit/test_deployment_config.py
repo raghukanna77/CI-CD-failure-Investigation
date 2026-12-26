@@ -28,6 +28,8 @@ def test_backend_image_is_locked_non_root_and_excludes_env_files() -> None:
     assert ".env\n" in dockerignore
     assert "tests/" in dockerignore
     assert "--no-proxy-headers" in dockerfile
+    assert "python -m pip uninstall --yes pip" in dockerfile
+    assert "pip-*.dist-info" in dockerfile
 
 
 def test_frontend_nginx_blocks_metrics_and_sets_restrictive_headers() -> None:
@@ -51,9 +53,11 @@ def test_frontend_nginx_blocks_metrics_and_sets_restrictive_headers() -> None:
 def test_frontend_image_uses_unprivileged_nginx_and_locked_install() -> None:
     dockerfile = _read("frontend/Dockerfile")
     assert "RUN npm ci --no-audit --no-fund" in dockerfile
-    assert "FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime" in dockerfile
+    assert "FROM nginxinc/nginx-unprivileged:1.30.6-alpine AS runtime" in dockerfile
+    assert "apk del --no-cache" in dockerfile
+    assert "apk upgrade --no-cache" in dockerfile
     assert "EXPOSE 8080" in dockerfile
-    assert "USER " not in dockerfile  # image already runs as uid 101
+    assert "USER 101" in dockerfile
 
 
 def test_prod_compose_hardens_app_containers_and_keeps_datastores_internal() -> None:

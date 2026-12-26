@@ -35,7 +35,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     HOME=/tmp
 
-RUN groupadd --gid 10001 cifi \
+# The runtime never installs packages; drop pip and its bundled dependencies
+# so the final image has no package installer and no stale vendored libraries.
+RUN python -m pip uninstall --yes pip \
+    && rm -rf /usr/local/lib/python3.13/site-packages/pip \
+       /usr/local/lib/python3.13/site-packages/pip-*.dist-info \
+    && rm -f /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.13 \
+    && groupadd --gid 10001 cifi \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /tmp \
        --shell /usr/sbin/nologin cifi \
     && mkdir -p /var/lib/cifi/logs \

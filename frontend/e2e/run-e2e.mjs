@@ -17,6 +17,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -36,7 +37,8 @@ const backendDir = path.join(projectRoot, "backend");
 const tmpDir = path.join(__dirname, ".tmp");
 const fixturesPath = path.join(tmpDir, "fixtures.json");
 const queueName = "cifi-e2e-investigations";
-const e2eSecretKey = "e2e-test-secret-key-at-least-32-characters-long";
+// Per-run random key: test-only, never reused and never persisted.
+const e2eSecretKey = randomBytes(32).toString("hex");
 const apiBase = "http://127.0.0.1:8000";
 const frontendBase = "http://localhost:5173";
 

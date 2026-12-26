@@ -1,0 +1,22 @@
+# Gitleaks configuration for CI Failure Investigator.
+# Keep the full default ruleset; allowlist only the exact fake credential
+# strings deliberately used to exercise redaction and the isolated E2E runner
+# (including their historical occurrences in earlier commits).
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake credentials in redaction tests and historical E2E fixture"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '(^|/)backend/tests/unit/test_redaction\.py$',
+  '(^|/)frontend/e2e/run-e2e\.mjs$',
+]
+regexes = [
+  "API_KEY='abcdef123456'",
+  "curl -H 'authorization: token abcdefghijklmnop'",
+  '\{"auth": "dXNlcjpwYXNzd29yZA=="\}',
+  'e2eSecretKey = "e2e-test-secret-key-at-least-32-characters-long"',
+]

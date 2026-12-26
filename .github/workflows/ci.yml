@@ -1,0 +1,316 @@
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly re-run so dependency and container vulnerability scans see a
+    # fresh advisory database even without a new commit.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+# Least privilege by default; no job needs a write token or registry secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.13"
+  NODE_VERSION: "24"
+  UV_VERSION: "0.13.9"
+
+jobs:
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint GitHub Actions workflows
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" -w /repo \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+  backend:
+    name: Backend checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: cifi_test
+          POSTGRES_USER: cifi
+          # Test-only service credential for the ephemeral CI database.
+          POSTGRES_PASSWORD: cifi_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cifi -d cifi_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      ENVIRONMENT: test
+      DATABASE_URL: postgresql+psycopg://cifi:cifi_ci_test@127.0.0.1:5432/cifi_test
+      TEST_DATABASE_URL: postgresql+psycopg://cifi:cifi_ci_test@127.0.0.1:5432/cifi_test
+      REDIS_URL: redis://127.0.0.1:6379/0
+      LOG_STORAGE_LOCAL_ROOT: /tmp/cifi-ci-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Generate ephemeral test secret
+        run: echo "SECRET_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+      - name: Install locked backend dependencies
+        working-directory: backend
+        run: uv sync --frozen --extra s3
+      - name: Ruff formatting and lint
+        working-directory: backend
+        run: |
+          uv run ruff format --check app tests scripts
+          uv run ruff check app tests scripts
+      - name: Type check
+        working-directory: backend
+        run: uv run mypy app
+      - name: Apply and verify migrations
+        working-directory: backend
+        run: |
+          uv run alembic upgrade head
+          uv run alembic check
+      - name: OpenAPI snapshot drift
+        working-directory: backend
+        run: |
+          uv run python scripts/export_openapi.py "$RUNNER_TEMP/openapi.json"
+          diff -u ../docs/api/openapi.json "$RUNNER_TEMP/openapi.json"
+      - name: Run backend tests
+        working-directory: backend
+        run: uv run pytest -o addopts="" -q
+
+  frontend:
+    name: Frontend checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked frontend dependencies
+        run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Run unit tests
+        run: npm test
+      - name: Build production bundle
+        run: npm run build
+      - name: Audit frontend dependencies
+        run: npm audit --audit-level=high
+
+  security:
+    name: Security scans
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history so gitleaks can check past commits too.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gitleaks secret scan
+        run: |
+          docker run --rm \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=/repo \
+            -v "$PWD:/repo" -w /repo \
+            zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            detect --source /repo --config /repo/.gitleaks.toml --redact --no-banner --exit-code 1
+      - name: Semgrep static analysis
+        run: |
+          docker run --rm \
+            --entrypoint semgrep \
+            -v "$PWD:/src" -w /src \
+            semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40 \
+            scan --metrics=off --disable-version-check --error \
+            --config p/python --config p/secrets --config p/typescript \
+            backend/app backend/scripts frontend/src
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install locked backend dependencies
+        working-directory: backend
+        run: uv sync --frozen --extra s3
+      - name: Bandit Python security scan
+        working-directory: backend
+        run: uv run --with bandit==1.9.4 bandit -q -r app
+      - name: Python dependency audit
+        working-directory: backend
+        run: uv run --with pip-audit==2.10.1 pip-audit
+
+  containers:
+    name: Container build and scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build backend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          tags: cifi-backend:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=cifi-backend
+          cache-to: type=gha,mode=max,scope=cifi-backend
+      - name: Build frontend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: frontend
+          tags: cifi-frontend:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=cifi-frontend
+          cache-to: type=gha,mode=max,scope=cifi-frontend
+      - name: Generate SBOMs and scan images
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          trivy_image="aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+          scan_image() {
+            component="$1"
+            image="$2"
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$PWD/reports:/reports" \
+              "$trivy_image" image \
+              --timeout 15m \
+              --format cyclonedx \
+              --output "/reports/sbom-${component}.cdx.json" \
+              --no-progress "$image"
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              "$trivy_image" image \
+              --timeout 15m \
+              --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+              --exit-code 1 --no-progress "$image"
+          }
+          scan_image backend cifi-backend:ci
+          scan_image frontend cifi-frontend:ci
+      - name: Upload container SBOMs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-sboms
+          path: reports/sbom-*.cdx.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  e2e:
+    name: Playwright E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: cifi_test
+          POSTGRES_USER: cifi
+          # Test-only service credential for the ephemeral CI database.
+          POSTGRES_PASSWORD: cifi_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cifi -d cifi_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://cifi:cifi_ci_test@127.0.0.1:5432/cifi_test
+      E2E_DATABASE_URL: postgresql+psycopg://cifi:cifi_ci_test@127.0.0.1:5432/cifi_e2e
+      REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen --extra s3
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright E2E against isolated stack
+        working-directory: frontend
+        run: npm run test:e2e
+      - name: Upload Playwright diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-e2e-diagnostics
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+            frontend/e2e/.tmp/*.log
+          if-no-files-found: ignore
+          retention-days: 7

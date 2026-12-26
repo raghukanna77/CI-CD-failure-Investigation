@@ -1,16 +1,18 @@
 # Security architecture
 
-- **Version:** 1.12
+- **Version:** 1.13
 - **Date:** 2026-12-26
-- **Scope:** controls implemented through Phase 17 (backend workflow/log
+- **Scope:** controls implemented through Phase 18 (backend workflow/log
   retrieval, redaction, storage, deterministic parsing, classification,
   historical comparison, evidence/hypotheses, Celery/Redis orchestration,
   React frontend, CSRF protection, Playwright browser E2E on an isolated
   seeded stack, fixed-window per-IP rate limiting, append-only audit
-  events/read API, structured logs/metrics with task correlation, and the
+  events/read API, structured logs/metrics with task correlation, the
   production-style Docker Compose deployment: non-root/read-only app
   containers, unprivileged static frontend with CSP, least-privilege
-  PostgreSQL runtime role). Planned controls are labelled **Planned**.
+  PostgreSQL runtime role, and GitHub Actions CI with pinned Actions/scanners,
+  Gitleaks/Semgrep/Bandit/pip-audit/npm audit/Trivy+SBOM gates and Dependabot).
+  Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -61,7 +63,7 @@ flow does not require it for confidential clients; the client secret stays
 server-side). Per-session CSRF headers for state-changing API requests are
 implemented (see section 2.9). Auth endpoints are rate-limited per resolved
 client IP (see section 2.10); edge/WAF DDoS protection remains **Planned**
-(no external TLS proxy/WAF was provisioned; Phase 18+).
+(no external TLS proxy/WAF was provisioned).
 
 ## 2. Authorization model (implemented)
 
@@ -613,9 +615,11 @@ policy, and cannot be forged without `SECRET_KEY`. See
 - The dev server proxies `/api` and `/health` to the backend so the browser
   stays same-origin. Separate-origin deployments must set
   `CORS_ALLOW_ORIGINS` and build with `VITE_API_BASE_URL`.
-- **Implemented (Phase 17):** `frontend/Dockerfile` builds `dist/` with
-  `npm ci` and serves it from `nginxinc/nginx-unprivileged:1.27-alpine` with
-  `frontend/nginx.conf`: restrictive CSP (`default-src 'self'` etc.), nosniff,
+- **Implemented (Phase 17, image updated Phase 18):** `frontend/Dockerfile`
+  builds `dist/` with `npm ci` and serves it from
+  `nginxinc/nginx-unprivileged:1.30.6-alpine` (unused modules removed,
+  build-time Alpine upgrades -> nginx 1.30.9) with `frontend/nginx.conf`:
+  restrictive CSP (`default-src 'self'` etc.), nosniff,
   frame-deny, referrer/permissions/COOP headers, `server_tokens off`, upload
   cap `1m`, same-origin `/api` and `/health*` proxy and `/metrics` blocked
   with `404`. The API sends its own CSP and headers. External TLS/HSTS
@@ -848,9 +852,11 @@ Implementation assets and the full verified record are in
 
 - **Images** (`backend/Dockerfile`, `frontend/Dockerfile`, `.dockerignore`):
   multi-stage builds; backend dependencies installed from `uv.lock`
-  (`uv sync --frozen --no-dev --extra s3`) with no build tools in runtime;
+  (`uv sync --frozen --no-dev --extra s3`) with no build tools or `pip` in
+  runtime (Phase 18 removed `pip` and its vendored packages);
   frontend built with `npm ci` from `package-lock.json`; backend runtime uid
-  `10001` (`cifi`), frontend `nginxinc/nginx-unprivileged:1.27-alpine` uid
+  `10001` (`cifi`), frontend `nginxinc/nginx-unprivileged:1.30.6-alpine` with
+  unused modules removed and build-time Alpine upgrades (nginx 1.30.9), uid
   `101`; `.env*` files are excluded from build contexts; uvicorn runs with
   `--no-proxy-headers` so client-IP trust stays controlled by application
   settings.
@@ -881,14 +887,16 @@ Implementation assets and the full verified record are in
 - **Database least privilege:** runtime `cifi_app` has DML only;
   `audit_logs` UPDATE/DELETE/TRUNCATE and `alembic_version` writes are revoked;
   `CREATE` on `public` is revoked. See section 4.
-- **Not implemented / remaining limits (labelled Planned):** Trivy/SBOM/image
-  signing and digest pinning (Phase 18 CI); hardening official PostgreSQL/Redis
-  containers with read-only rootfs/`cap_drop`; TLS to PostgreSQL/Redis;
-  Docker/orchestrator secret manager; encrypted offsite backup automation;
-  multi-host deployment/autoscaling; centralized log shipping, worker metrics
-  endpoint, tracing/alerting and Prometheus/Grafana stack; real S3 bucket
-  testing; Playwright E2E against the production-style stack; live GitHub
-  webhook -> worker -> report on this stack.
+- **Not implemented / remaining limits (labelled Planned):** image
+  signing/attestation, digest pinning of base/service images and registry
+  publishing (CI Trivy scanning + SBOM artifacts implemented Phase 18);
+  hardening official PostgreSQL/Redis containers with read-only
+  rootfs/`cap_drop`; TLS to PostgreSQL/Redis; Docker/orchestrator secret
+  manager; encrypted offsite backup automation; multi-host
+  deployment/autoscaling; centralized log shipping, worker metrics endpoint,
+  tracing/alerting and Prometheus/Grafana stack; real S3 bucket testing;
+  Playwright E2E against the production-style stack; live GitHub webhook ->
+  worker -> report on this stack.
 
 **Verified (2026-12-26):** Compose config/build/up; all six long-running
 services healthy/up; migrations head `8b6f4c2a91d3`; runtime privilege probes;
@@ -903,6 +911,57 @@ GitHub flows.
 **Tests:** `backend/tests/unit/test_deployment_config.py` (static invariants
 for Dockerfiles, nginx, Compose hardening/ports/runtime role, SQL grants,
 `.env.example`, deployment docs).
+
+### 2.14 CI/CD and supply-chain controls (implemented — Phase 18)
+
+Implementation assets and the full verified record are in
+`docs/ci-cd/README.md`.
+
+- **Workflow** (`.github/workflows/ci.yml`): triggers on push/PR to `main`,
+  weekly schedule and `workflow_dispatch`; `permissions: contents: read`,
+  no `pull_request_target`, no repository secrets; concurrency cancels
+  superseded PR runs; every `actions/checkout` uses
+  `persist-credentials: false`. Six required checks: `Workflow lint`
+  (actionlint image pinned by digest), `Backend checks` (PostgreSQL 16 + Redis
+  7 services; Ruff, mypy, Alembic upgrade/check, OpenAPI drift diff, full
+  pytest with a per-run `SECRET_KEY` generated via `openssl rand -hex 32`),
+  `Frontend checks` (Node 24, `npm ci`, typecheck, ESLint, Vitest, build,
+  `npm audit --audit-level=high`), `Security scans` (Gitleaks full history
+  with `.gitleaks.toml`, Semgrep `p/python`/`p/secrets`/`p/typescript`,
+  Bandit 1.9.4, pip-audit 2.10.1), `Container build and scan` (Buildx
+  `load: true`, `push: false`; Trivy CycloneDX SBOMs uploaded 14 days; Trivy
+  fails on fixable HIGH/CRITICAL findings) and `Playwright E2E` (isolated
+  `cifi_e2e` database with real Celery worker; failure artifacts exclude
+  `.tmp/fixtures.json`).
+- **Pinning:** every third-party Action is pinned to a full 40-char commit
+  SHA with a version comment; Gitleaks, Semgrep, Trivy and actionlint images
+  are pinned by `@sha256:` digest. `postgres:16-alpine`/`redis:7-alpine` and
+  Dockerfile base image tags are not digest-pinned (**Planned**).
+- **Secret-scanning allowlist** (`.gitleaks.toml`): keeps the full default
+  ruleset; a single `condition = "AND"`, `regexTarget = "line"` allowlist
+  permits only exact fake credential fixtures in
+  `backend/tests/unit/test_redaction.py` and historical
+  `frontend/e2e/run-e2e.mjs` lines. The E2E runner now generates a random
+  per-run secret; `seed_e2e.py` uses validated/trusted `exec_driver_sql`
+  instead of f-string SQL (Semgrep 0 findings).
+- **Dependency automation** (`.github/dependabot.yml`): weekly grouped
+  minor/patch updates (max 5 open PRs) for `uv` (`/backend`), `npm`
+  (`/frontend`), `github-actions` (`/`), `docker` (`/backend`, `/frontend`)
+  and `docker-compose` (`/`). No auto-merge.
+- **Branch protection / repository settings (Planned):** required status
+  checks on `main`, dependency-review action, CodeQL/code-scanning SARIF
+  upload, secret scanning/push protection and Dependabot alert/security-update
+  toggles require repository admin rights not available locally; documented
+  with an example API payload in `docs/ci-cd/README.md`.
+- **Continuous deployment (Planned):** no registry push, image signing,
+  digest promotion or automated deploy workflow exists; deployment remains
+  the manual Compose procedure in `docs/deployment/README.md`.
+
+**Tests:** `backend/tests/unit/test_ci_config.py` (static invariants: read-only
+permissions, no `pull_request_target`, SHA-pinned Actions, `checkout`
+credential persistence disabled, required jobs/triggers, pinned scanner
+digests, fail-closed scan flags, gitleaks allowlist narrowness, Dependabot
+coverage and documented **Planned** branch protection/CD).
 
 ## 3. Transport and HTTP hardening (implemented)
 
@@ -959,8 +1018,8 @@ for Dockerfiles, nginx, Compose hardening/ports/runtime role, SQL grants,
 | Abuse quotas | Per-tenant task quotas and edge/WAF DDoS protection; `RATE_LIMIT_TRUSTED_PROXY_HOPS` must match the deployed proxy chain (Compose sets `1` for bundled nginx) | Post-15 / 17+ |
 | Frontend hosting | **Implemented Phase 17:** unprivileged nginx static SPA with restrictive CSP/security headers and `/metrics` 404; external TLS terminator not provisioned here | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
-| Containers | **Implemented Phase 17:** app containers non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, internal databases, least-privilege runtime DB role. **Planned:** Trivy/SBOM/signing, digest pinning, PostgreSQL/Redis container hardening, TLS to datastores, secret manager, encrypted offsite backups | 17 / 18 |
-| CI/CD | Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans, Dependabot, pinned Actions | 18 |
+| Containers | **Implemented Phases 17/18:** app containers non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, internal databases, least-privilege runtime DB role, CI Trivy HIGH/CRITICAL scans + CycloneDX SBOM artifacts. **Planned:** image signing, digest pinning/registry publishing, PostgreSQL/Redis container hardening, TLS to datastores, secret manager, encrypted offsite backups | 17 / 18 |
+| CI/CD | **Implemented Phase 18:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, least-privilege workflow. **Planned:** branch protection/required checks, dependency-review, CodeQL/SARIF, image signing/digest pinning, automated CD | 18 |
 
 ## 6. Verification commands
 
@@ -1003,11 +1062,19 @@ uv run pytest tests/unit/test_logging.py tests/unit/test_metrics.py \
   tests/unit/test_orchestration.py tests/unit/test_config.py -q
 ```
 
-Phase 17 static deployment invariants and runtime checks:
+Phase 17/18 static deployment and CI invariants:
 
 ```bash
 cd backend
-uv run pytest tests/unit/test_deployment_config.py -q
+uv run pytest tests/unit/test_deployment_config.py tests/unit/test_ci_config.py -q
+
+cd ..
+docker run --rm -v "$PWD:/repo" -w /repo \
+  rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+  .github/workflows/ci.yml
+```
+
+Phase 17 runtime checks:
 
 # From the repo root (requires Docker; use a disposable production-like env file)
 docker compose --env-file .env.production -f docker-compose.prod.yml config

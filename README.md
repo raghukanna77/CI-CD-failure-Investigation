@@ -5,7 +5,7 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-17 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-18 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
@@ -17,12 +17,14 @@ diagnosis instead of a single guessed root cause.
 > in-process fallback, append-only audit events with an admin-only
 > tenant-scoped read endpoint), observability (structured redacted JSON logs,
 > request/task correlation, bounded Prometheus metrics at `/metrics` with
-> production bearer-token protection), and production-style Docker Compose
+> production bearer-token protection), production-style Docker Compose
 > deployment (non-root read-only app containers, unprivileged nginx SPA with
 > restrictive CSP, internal-only PostgreSQL/Redis, one-shot migrations and a
-> least-privilege runtime DB role) are implemented and tested. CI/CD
-> (Phase 18), final integration validation (Phase 19) and docs polish
-> (Phase 20) remain. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> least-privilege runtime DB role), and CI/CD (SHA-pinned GitHub Actions for
+> backend/frontend/E2E/security/container-SBOM checks, Dependabot, and
+> scan-clean production images) are implemented and tested. Final integration
+> validation (Phase 19) and docs polish (Phase 20) remain. See
+> [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -39,6 +41,7 @@ diagnosis instead of a single guessed root cause.
 | Tests | Pytest, HTTPX/TestClient, pytest-cov |
 | Quality | Ruff, mypy, ESLint, TypeScript `tsc --noEmit` |
 | Local infrastructure | Docker Compose |
+| CI / supply chain | GitHub Actions (SHA-pinned), Dependabot, Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy + CycloneDX SBOM |
 
 ## Repository layout
 
@@ -71,11 +74,14 @@ ci-failure-investigator/
 │   ├── playwright.config.ts
 │   ├── .env.example
 │   └── vite.config.ts      # dev proxy /api and /health -> :8000
+├── .github/                # CI workflow and Dependabot configuration
 ├── docs/                   # architecture, database, API reference, security, ADRs
-├── infrastructure/         # PostgreSQL runtime-role init SQL
+├── docs/ci-cd/             # CI jobs, required checks, branch protection notes
 ├── docs/deployment/        # topology, proxy/TLS notes, runbook
+├── infrastructure/         # PostgreSQL runtime-role init SQL
 ├── docker-compose.yml      # local PostgreSQL + Redis
 ├── docker-compose.prod.yml # production-style API/worker/beat/frontend stack
+├── .gitleaks.toml          # full default ruleset + narrow test-fixture allowlist
 └── .env.example
 ```
 
@@ -171,7 +177,23 @@ configuration, TLS/ingress/`/metrics` notes, verified checks and remaining
 **Planned** controls, and
 [docs/deployment/RUNBOOK.md](docs/deployment/RUNBOOK.md) for backups, restores,
 rollback, secret rotation and incident procedures. No public host/TLS proxy was
-provisioned and CI/CD (Phase 18) is not wired yet.
+provisioned. CI runs on GitHub Actions (Phase 18); see
+[docs/ci-cd/README.md](docs/ci-cd/README.md).
+
+### CI/CD (Phase 18)
+
+`.github/workflows/ci.yml` runs on pushes/PRs to `main`, weekly, and manually
+with a read-only `GITHUB_TOKEN` (`permissions: contents: read`). Six checks
+cover workflow lint (actionlint), backend checks (PostgreSQL/Redis services,
+Ruff, mypy, migrations, OpenAPI drift, full pytest), frontend checks
+(typecheck, ESLint, Vitest, build, `npm audit`), security scans (Gitleaks,
+Semgrep, Bandit, pip-audit), container builds with Trivy HIGH/CRITICAL scans
+and CycloneDX SBOM artifacts, and Playwright E2E against an isolated seeded
+`cifi_e2e` stack. Actions and scanner images are pinned by commit SHA/digest;
+no registry pushes, signing or production secrets are used. Dependabot checks
+`uv`, npm, GitHub Actions and Docker/Docker Compose manifests weekly. Branch
+protection and deployment automation remain **Planned** (see
+[docs/ci-cd/README.md](docs/ci-cd/README.md)).
 
 In a second terminal, start the frontend:
 
@@ -358,6 +380,7 @@ diagnostic service logs to `e2e/.tmp/` (both gitignored) on failure.
 ## Documentation
 
 - [API reference](docs/api/README.md) ([OpenAPI snapshot](docs/api/openapi.json))
+- [CI/CD guide](docs/ci-cd/README.md)
 - [Deployment guide](docs/deployment/README.md) and [runbook](docs/deployment/RUNBOOK.md)
 - [Architecture overview](docs/architecture/overview.md)
 - [Database design proposal](docs/database/er-diagram.md)

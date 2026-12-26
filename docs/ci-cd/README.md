@@ -1,0 +1,237 @@
+# CI/CD and repository automation (Phase 18)
+
+This repository uses GitHub Actions for continuous integration, Trivy for
+container/SBOM checks, and Dependabot for dependency update pull requests.
+Deployment remains the manual, production-style Compose procedure in
+[docs/deployment/README.md](../deployment/README.md) until a deployment target
+and credentials are provisioned; automated deployment (CD) and registry
+publishing are **Planned** (not implemented).
+
+## Workflow overview
+
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs on:
+
+- every push to `main`;
+- every pull request targeting `main`;
+- a weekly schedule (`17 3 * * 1`, Monday 03:17 UTC) so vulnerability scans
+  re-evaluate a fresh advisory database even without a new commit;
+- manual `workflow_dispatch`.
+
+Concurrency is grouped by workflow and ref; pull-request runs cancel superseded
+runs, while runs on `main` are not cancelled. The repository default token is
+read-only (`permissions: contents: read`); no repository secrets are required
+by CI.
+
+| Required check name | Job | What it verifies |
+|---|---|---|
+| `Workflow lint` | `workflow-lint` | `actionlint` 1.7.12 parses/lints the GitHub Actions workflow (pinned Docker image by digest). |
+| `Backend checks` | `backend` | With PostgreSQL 16 (`cifi_test`) and Redis 7 services: `uv sync --frozen --extra s3`; `ruff format --check` and `ruff check`; `mypy app`; `alembic upgrade head` and `alembic check`; OpenAPI export diff against `docs/api/openapi.json`; full `pytest` suite (including real PostgreSQL integration tests). |
+| `Frontend checks` | `frontend` | Node 24 + `npm ci`; `npm run typecheck`, `npm run lint`, Vitest (`npm test`), production build (`npm run build`), and `npm audit --audit-level=high`. |
+| `Security scans` | `security` | Gitleaks 8.30.1 over full git history with `.gitleaks.toml`; Semgrep (`p/python`, `p/secrets`, `p/typescript`) on `backend/app`, `backend/scripts`, `frontend/src`; Bandit 1.9.4 on `backend/app`; `pip-audit` 2.10.1 on the locked backend environment. |
+| `Container build and scan` | `containers` | BuildKit builds both production images (GHA cache, `load: true`, `push: false`), generates CycloneDX SBOMs with Trivy 0.77.0, and fails on fixable HIGH/CRITICAL image vulnerabilities (`--ignore-unfixed --exit-code 1`). SBOMs are uploaded as the `container-sboms` artifact for 14 days. |
+| `Playwright E2E` | `e2e` | With PostgreSQL/Redis services, installs locked backend/frontend dependencies and Chromium, then runs `npm run test:e2e` against the isolated seeded `cifi_e2e` stack with a real Celery worker. Diagnostics are uploaded on failure. |
+
+Test-only credentials (`cifi_ci_test` for the ephemeral loopback PostgreSQL
+service) are not production secrets; backend `SECRET_KEY` is generated per run
+with `openssl rand -hex 32`; E2E generates a random per-run `SECRET_KEY` in
+`frontend/e2e/run-e2e.mjs`. No live GitHub, OAuth, Docker registry, cloud or
+LLM credentials are used.
+
+### Supply-chain and security posture
+
+- All third-party GitHub Actions references are pinned to full commit SHAs
+  with version comments; Dependabot updates them.
+- Scanner containers (Gitleaks, Semgrep, Trivy, actionlint) are pinned by
+  digest. CI service images (`postgres:16-alpine`, `redis:7-alpine`) and
+  Dockerfile base image tags are version tags, not digest-pinned (digest
+  pinning/automation remains **Planned**).
+- `actions/checkout` uses `persist-credentials: false` in every job; there is
+  no `pull_request_target` trigger and no untrusted PR code receives a write
+  token.
+- Gitleaks runs over full history. `.gitleaks.toml` keeps the full default
+  ruleset and allowlists only exact fake credential lines in
+  `backend/tests/unit/test_redaction.py` and `frontend/e2e/run-e2e.mjs`
+  (including historical commits before the E2E secret became random).
+- Semgrep runs with metrics disabled and an explicit rule set on application
+  code and scripts; tests are intentionally outside its target paths.
+- Container scans fail the job on fixable HIGH/CRITICAL findings. SBOMs are
+  CycloneDX JSON artifacts; no image is pushed to a registry and no image
+  signing/attestation is performed (**Planned**).
+- The Playwright failure artifact excludes `frontend/e2e/.tmp/fixtures.json`
+  (test-only session tokens) and uploads only logs/Playwright reports;
+  Playwright reports/traces can contain ephemeral seeded test-only cookies and
+  expire after 7 days.
+
+### Image hardening changes made with this phase
+
+To make the container gate start clean:
+
+- `backend/Dockerfile` removes `pip` and its bundled libraries from the final
+  runtime image (the runtime only executes the pre-built `.venv`). The earlier
+  Trivy HIGH findings were from pip's vendored `msgpack`, `setuptools` and
+  `urllib3`.
+- `frontend/Dockerfile` uses `nginxinc/nginx-unprivileged:1.30.6-alpine`, drops
+  unused dynamic modules (`xslt`, `geoip`, `image-filter`, `njs`), unpins
+  nginx in the APK world file and applies Alpine security upgrades at build
+  time (nginx 1.30.9, current Alpine 3.24 packages), then runs as uid `101`.
+  The image is scanned in CI on build.
+
+## Dependency automation
+
+[`.github/dependabot.yml`](../../.github/dependabot.yml) configures weekly
+Dependabot checks (Monday 04:00 UTC, max 5 open PRs each) for:
+
+- `uv` in `/backend` (`pyproject.toml` / `uv.lock`);
+- `npm` in `/frontend`;
+- `github-actions` in `/`;
+- `docker` in `/backend` and `/frontend` (Dockerfiles);
+- `docker-compose` in `/` (`docker-compose.yml` and `docker-compose.prod.yml`
+  service images; Dependabot's `docker` ecosystem does not scan Compose files).
+
+Minor/patch updates are grouped for `uv`, `npm` and `github-actions`; major
+updates open individually. No auto-merge is configured, so every update goes
+through the same CI checks.
+
+**Planned / requires repository settings:** Dependabot alerts and Dependabot
+security updates must be enabled in GitHub repository settings; secret scanning
+/ push protection and CodeQL/code-scanning SARIF uploads are not configured by
+this workflow. Dependency-review action on PRs is also **Planned**.
+
+## Branch protection and required checks
+
+Branch protection is **Planned — not configured by this repository's code or
+verified from local tooling**. The repository owner should enable protection on
+`main` with:
+
+- require a pull request before merging (approvals as appropriate for the team);
+- require status checks to pass and mark these six checks as required:
+  `Workflow lint`, `Backend checks`, `Frontend checks`, `Security scans`,
+  `Container build and scan`, `Playwright E2E`;
+- require branches to be up to date and conversation resolution;
+- block force pushes and branch deletion;
+- optionally include administrators.
+
+Example (run by someone with admin rights; not run in this phase because no
+admin token/`gh` is available locally):
+
+```bash
+gh api --method PUT repos/OWNER/REPO/branches/main/protection --input - <<'JSON'
+{
+  "required_status_checks": {
+    "strict": true,
+    "contexts": [
+      "Workflow lint",
+      "Backend checks",
+      "Frontend checks",
+      "Security scans",
+      "Container build and scan",
+      "Playwright E2E"
+    ]
+  },
+  "enforce_admins": false,
+  "required_pull_request_reviews": {"required_approving_review_count": 1},
+  "restrictions": null,
+  "allow_force_pushes": false,
+  "allow_deletions": false
+}
+JSON
+```
+
+If check names change, update both the workflow `name:` values, this table and
+the protection configuration together.
+
+## Continuous deployment (Planned)
+
+No automated deployment workflow exists yet because there is no target host,
+registry, DNS/TLS certificate or deployment credential in scope. The manual
+procedure in [docs/deployment/RUNBOOK.md](../deployment/RUNBOOK.md) remains the
+deployment path. A future CD workflow should:
+
+1. run only on protected tags/branches with GitHub Environment approvals;
+2. authenticate to a registry/cloud with OIDC short-lived credentials rather
+   than long-lived secrets;
+3. push images, record immutable digests, generate/inspect SBOMs and sign
+   attestations;
+4. deploy to a staging target first, run migrations as a one-shot job, verify
+   `/health/ready` and the frontend smoke check, then promote the same digest;
+5. keep production secrets in a secret manager, never in workflow files or
+   build logs.
+
+## Local reproduction and verification
+
+Run from the repository root unless noted. These are the same commands encoded
+in the workflow:
+
+```bash
+# Workflow syntax/semantics
+docker run --rm -v "$PWD:/repo" -w /repo \
+  rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+  .github/workflows/ci.yml
+
+# Secret scan (full history; requires fetch-depth 0 in CI)
+docker run --rm -v "$PWD:/repo" -w /repo \
+  zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+  detect --source /repo --config /repo/.gitleaks.toml --redact --no-banner --exit-code 1
+
+# Semgrep static analysis (from the repository root)
+docker run --rm --entrypoint semgrep -v "$PWD:/src" -w /src \
+  semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40 \
+  scan --metrics=off --disable-version-check --error \
+  --config p/python --config p/secrets --config p/typescript \
+  backend/app backend/scripts frontend/src
+
+# Python audits (from backend/ after uv sync --frozen --extra s3)
+cd backend
+uv run --with bandit==1.9.4 bandit -q -r app
+uv run --with pip-audit==2.10.1 pip-audit
+cd ..
+
+# Frontend audit/build (from frontend/)
+npm audit --audit-level=high
+
+# Container SBOM + scan (images built locally as cifi-backend:ci / cifi-frontend:ci)
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+  aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+  image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress cifi-backend:ci
+
+# If the vulnerability DB download is slow, mount a cache volume and raise
+# the timeout: add `-v cifi-trivy-cache:/root/.cache/trivy` before the image
+# and `--timeout 15m` after `image`.
+```
+
+Backend tests in CI use a PostgreSQL/Redis service pair; locally the same
+checks can be run against the Compose services with `TEST_DATABASE_URL` set to
+`cifi_test` (see the root README test section). E2E runs with
+`DATABASE_URL`/`E2E_DATABASE_URL` and `REDIS_URL` pointing at the services;
+`backend/scripts/seed_e2e.py` creates and migrates `cifi_e2e`.
+
+## Verification record (2026-12-26)
+
+Local verification actually run for this phase:
+
+- `actionlint` on `.github/workflows/ci.yml`: exit `0` (no findings).
+- Gitleaks full-history scan: **no leaks found** (clean after narrow fixture
+  allowlist; scanning the working tree separately also only flagged the local
+  gitignored `.env`, confirming it is not allowlisted).
+- Semgrep (`p/python`, `p/secrets`, `p/typescript`; 261 rules on 126 files):
+  **0 findings** (after replacing dynamic `text()` SQL in `seed_e2e.py` with
+  validated/trusted `exec_driver_sql`).
+- Bandit 1.9.4 (`-q -r app`): clean; `pip-audit` 2.10.1: no known
+  vulnerabilities; `npm audit --audit-level=high`: 0 vulnerabilities.
+- Trivy 0.77.0 scans of built backend/frontend images after the Dockerfile
+  fixes: **0 fixable HIGH/CRITICAL** findings; CycloneDX SBOMs generated
+  successfully (backend: spec 1.7, 153 components; frontend: spec 1.7, 32
+  components). The vulnerability DB download from `mirror.gcr.io` was slow
+  locally, so the workflow passes `--timeout 15m` to Trivy; a local cache
+  volume works too.
+- Production-style Compose smoke re-run with the hardened images and a
+  temporary fake env file (torn down with `down -v`): config/build/up OK,
+  `/health/ready` 200 through nginx, CSP/security headers present, `/metrics`
+  404 through nginx, frontend runs as uid `101` with nginx 1.30.9.
+- Full backend/frontend/E2E test results are recorded in
+  `DEVELOPMENT_PROGRESS.md` Phase 18.
+
+Remote GitHub Actions execution and branch protection are **not yet verified**
+from local tooling; the first push triggers the workflow. Check the repository
+Actions tab or `gh run list` (if available) to confirm all six jobs pass before
+relying on the required checks above.

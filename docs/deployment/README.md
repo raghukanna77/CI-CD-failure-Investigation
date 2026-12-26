@@ -1,4 +1,4 @@
-# Deployment guide (Phase 17)
+# Deployment guide (Phase 17; CI image scanning added in Phase 18)
 
 Production-style single-host deployment for CI Failure Investigator using
 Docker Compose. This is a reference topology for a small deployment; no public
@@ -41,8 +41,8 @@ PostgreSQL and Redis publish no host ports. The API is only reachable from the
 
 | File | Purpose |
 |---|---|
-| `backend/Dockerfile` | Multi-stage image for API, worker, beat and migrations. `uv sync --frozen --no-dev --extra s3` from `uv.lock`; runtime is `python:3.13-slim-bookworm`, non-root uid `10001`, no build tools, runnable with a read-only root filesystem. |
-| `frontend/Dockerfile` | Builds the Vite SPA with `node:24-alpine` (`npm ci`) and serves `dist/` with `nginxinc/nginx-unprivileged:1.27-alpine` (uid `101`, port `8080`). |
+| `backend/Dockerfile` | Multi-stage image for API, worker, beat and migrations. `uv sync --frozen --no-dev --extra s3` from `uv.lock`; runtime is `python:3.13-slim-bookworm`, non-root uid `10001`, no build tools, and `pip` plus its vendored packages are removed (the runtime only executes the pre-built `.venv`). Runnable with a read-only root filesystem. |
+| `frontend/Dockerfile` | Builds the Vite SPA with `node:24-alpine` (`npm ci`) and serves `dist/` with `nginxinc/nginx-unprivileged:1.30.6-alpine` (uid `101`, port `8080`). Unused nginx modules (`xslt`, `geoip`, `image-filter`, `njs`) are removed, nginx is unpinned from the APK world file and `apk upgrade --no-cache` applies current Alpine security updates at build time (nginx 1.30.9 in the verified image). |
 | `frontend/nginx.conf` | Static SPA fallback, same-origin `/api` and `/health` reverse proxy, CSP and security headers, `/metrics` denial, upload cap `1m`. |
 | `docker-compose.prod.yml` | Production-style stack: `postgres`, `redis`, `migrate`, `db-init`, `api`, `worker`, `beat`, `frontend`. App containers use `read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]` and `no-new-privileges:true`; no Docker socket or host bind mounts are used. |
 | `infrastructure/postgres/init-runtime-role.sql` | Creates/updates the `cifi_app` login role and grants DML only; revokes DDL on `public`, `alembic_version` writes and `audit_logs` UPDATE/DELETE/TRUNCATE. |
@@ -258,13 +258,15 @@ internal Docker network. The token is static; rotation requires updating
   off-host and access-controlled (`0600` locally); encrypted offsite backup
   automation is **Planned**.
 
-## Security control status (Phase 17)
+## Security control status (Phase 17; image hardening/scanning and CI added in Phase 18)
 
-Implemented and verified in this phase:
+Implemented and verified:
 
 - Multi-stage backend/frontend images with locked dependencies (`uv.lock`,
   `package-lock.json`), non-root runtime users (`10001` / `101`), no build tools
-  in backend runtime, no `.env` files in build contexts.
+  or `pip` in the backend runtime (Phase 18), no `.env` files in build
+  contexts, and patched Alpine/nginx packages in the frontend runtime
+  (Phase 18).
 - Production Compose hardening for `api`, `worker`, `beat`, `migrate` and
   `frontend`: read-only root filesystem, `/tmp` tmpfs (plus nginx cache tmpfs),
   `cap_drop: ALL`, `no-new-privileges:true`, no privileged mode, no Docker
@@ -286,10 +288,13 @@ Implemented and verified in this phase:
 - No public deployment, DNS, TLS certificate or real GitHub OAuth/App
   credentials were provisioned; live GitHub webhook -> worker -> report has not
   been exercised against this stack.
-- Image vulnerability scanning (Trivy) and SBOM/signing are **Planned for Phase
-  18 CI**; `trivy` is not installed locally and Docker Scout requires a Docker
-  ID login (external credentials unavailable). Base images are version-pinned
-  tags but not digest-pinned; automate digest updates/rebuilds in CI.
+- CI image scanning is implemented in Phase 18: `.github/workflows/ci.yml`
+  builds both images, generates CycloneDX SBOM artifacts (14-day retention)
+  and fails on fixable HIGH/CRITICAL Trivy findings. Registry publishing,
+  image signing/attestation and digest pinning of base images remain
+  **Planned**; base images and CI service images are version tags, not
+  digests. Scan a built image locally with:
+  `docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress cifi-backend:ci-test`.
 - PostgreSQL and Redis still run the official images with their default users
   and without read-only root filesystems or `cap_drop: ALL`; hardening them
   requires image-specific capability/volume work and is **Planned**. They do
@@ -308,8 +313,9 @@ Implemented and verified in this phase:
 - Multi-host deployment, autoscaling, rolling zero-downtime deploys and
   Kubernetes manifests are **Planned**; the reference topology is single-host
   Compose with a shared `log_data` volume.
-- Playwright E2E runs against an isolated seeded local stack, not against the
-  production-style Compose stack, and is not wired into CI until Phase 18.
+- Playwright E2E is wired into CI in Phase 18 (`Playwright E2E` job against an
+  isolated seeded `cifi_e2e` PostgreSQL/Redis stack with a real Celery worker),
+  but still does not run against the production-style Compose stack.
 
 ## Verification record (2026-12-26)
 
@@ -347,5 +353,25 @@ Playwright smoke against http://127.0.0.1:18080/: HTTP 200, login page renders,
     (one expected 401 from unauthenticated /api/v1/auth/me)
 ```
 
-Trivy/Docker Scout image scanning was not run (tool unavailable / requires
-Docker ID login); it is tracked for Phase 18 CI.
+### Phase 18 CI and image-scan verification (2026-12-26)
+
+See [docs/ci-cd/README.md](../ci-cd/README.md) for the workflow, local
+reproduction commands and full verification record. Container summary:
+
+```text
+backend image rebuild (pip removed): uid 10001:10001, uvicorn 0.58.0, pip absent
+frontend image rebuild (nginx 1.30.6 base + apk upgrade): uid 101:101, nginx 1.30.9,
+  nginx -t passes with --add-host api:127.0.0.1, /metrics -> 404
+Trivy 0.77.0 image scan (HIGH,CRITICAL --ignore-unfixed --exit-code 1):
+  cifi-backend:ci-test   clean (0 findings)
+  cifi-frontend:ci-test  clean (0 findings)
+Trivy CycloneDX SBOM: valid spec 1.7 (backend 153 components, frontend 32)
+actionlint workflow lint: exit 0
+production Compose smoke with updated images (fake temp env, down -v after):
+  /health/ready -> 200 JSON database ok; / -> 200 with CSP/security headers;
+  /metrics through frontend -> 404; frontend uid 101, nginx 1.30.9
+```
+
+The earlier Trivy/Docker Scout scan gap from Phase 17 is closed for local
+images and CI; public deployment, registry signing/digest pinning and live
+GitHub flows remain **Planned**.

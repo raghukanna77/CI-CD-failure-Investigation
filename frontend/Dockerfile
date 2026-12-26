@@ -20,10 +20,27 @@ ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
 
 RUN npm run build
 
-FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.30.6-alpine AS runtime
+
+# The base image pins nginx and optional dynamic modules to an exact release.
+# Remove modules this deployment does not load, unpin nginx in the APK world
+# file, and apply the latest Alpine security updates at build time (CI scans
+# the resulting image and fails on fixable HIGH/CRITICAL findings). The
+# nginx-unprivileged config (pid/temp paths under /tmp) is preserved.
+USER root
+RUN apk del --no-cache \
+        nginx-module-xslt \
+        nginx-module-geoip \
+        nginx-module-image-filter \
+        nginx-module-njs \
+    && sed -i 's/^nginx=.*/nginx/' /etc/apk/world \
+    && apk upgrade --no-cache \
+    && grep -q 'pid        /tmp/nginx.pid;' /etc/nginx/nginx.conf
 
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+
+USER 101
 
 EXPOSE 8080
 

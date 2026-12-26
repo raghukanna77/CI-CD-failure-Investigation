@@ -216,3 +216,21 @@ least-privilege `cifi_app` runtime DB role. Raw logs use a shared `log_data`
 volume on one host or S3-compatible storage for multi-host deployments. TLS is
 terminated by an external proxy/ingress that is not provisioned by this repo.
 See [docs/deployment/README.md](../deployment/README.md).
+
+
+## CI/CD (Phase 18)
+
+`.github/workflows/ci.yml` provides six required checks on pushes/PRs to
+`main`, a weekly schedule and manual dispatch: `Workflow lint` (actionlint),
+`Backend checks` (ruff, mypy, migrations, OpenAPI drift, full pytest against
+PostgreSQL 16 + Redis 7 services), `Frontend checks` (typecheck, lint, Vitest,
+build, npm audit), `Security scans` (Gitleaks full history, Semgrep, Bandit,
+pip-audit), `Container build and scan` (Buildx image builds, Trivy
+HIGH/CRITICAL scan and CycloneDX SBOM upload; no registry push) and
+`Playwright E2E` (isolated seeded `cifi_e2e` stack with a real Celery worker).
+The workflow is read-only (`permissions: contents: read`), pins all Actions by
+commit SHA and scanner images by digest, disables checkout credential
+persistence and cancels superseded PR runs. `.github/dependabot.yml` covers
+`uv`, npm, GitHub Actions, Docker and Docker Compose manifests weekly.
+Branch protection/required-check enforcement and automated deployment are
+**Planned**; see [docs/ci-cd/README.md](../ci-cd/README.md).

@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.13
+- **Version:** 1.14
 - **Date:** 2026-12-26
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 17
-  (including the production-style Compose deployment).
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 18
+  (including the production-style Compose deployment and GitHub Actions CI).
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,7 +11,7 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 17)
+### Implemented today (through Phase 18)
 
 ```
 Developer ──HTTPS──> TLS proxy/ingress (**not provisioned here**) ──HTTP loopback:8080──> nginx-unprivileged static SPA (+ /api, /health proxy; /metrics -> 404)
@@ -74,9 +74,13 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
   `audit_logs` UPDATE/DELETE/TRUNCATE and `alembic_version` writes revoked.
   App images are built from `uv.lock`/`package-lock.json`; `.env*` files are
   excluded from build contexts and containers read `.env.production` at
-  runtime. Trivy scanning, digest pinning, secret-manager delivery, TLS to
-  PostgreSQL/Redis and hardening of the stateful PostgreSQL/Redis containers
-  remain **Planned**.
+  runtime. GitHub Actions CI (`.github/workflows/ci.yml`) runs read-only,
+  SHA-pinned jobs for backend/frontend checks, Playwright E2E, Gitleaks,
+  Semgrep, Bandit, pip-audit, npm audit, and Trivy HIGH/CRITICAL image scans
+  with CycloneDX SBOM artifacts; Dependabot covers uv/npm/GitHub Actions/Docker
+  and Docker Compose manifests. Image signing/attestation, digest pinning of
+  base images, secret-manager delivery, TLS to PostgreSQL/Redis and hardening
+  of the stateful PostgreSQL/Redis containers remain **Planned**.
 - Log bodies live in local filesystem storage (development; shared `log_data`
   volume on the single-host production stack) or S3-compatible object storage;
   PostgreSQL holds metadata, server-generated storage keys, reports,
@@ -90,9 +94,11 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 
 - Optional LLM explanation adapter (evidence-bounded, no tools, must not
   override deterministic analysis).
-- Trivy image scans / digest pinning / image signing (Phase 18 CI); TLS to
-  PostgreSQL and Redis; Docker/orchestrator secret delivery; hardening of the
-  official PostgreSQL/Redis containers; multi-host deployment.
+- Image signing/attestation / digest pinning / registry publishing (CI
+  scanning and SBOMs are implemented in Phase 18); branch protection and
+  dependency-review/CodeQL SARIF uploads; TLS to PostgreSQL and Redis;
+  Docker/orchestrator secret delivery; hardening of the official
+  PostgreSQL/Redis containers; multi-host deployment.
 - Automatic audit-log retention/purge and per-tenant task quotas (tracked
   post-Phase-15; audit rows are append-only in the app and have UPDATE/DELETE/
   TRUNCATE revoked for the runtime DB role; the owner role still owns them).
@@ -135,7 +141,7 @@ security decisions made in Phase 3-6 are expensive to reverse.
 | B6 | Backend → GitHub API | HTTPS + App JWT (RS256, 9 min) / cached installation token | Implemented |
 | B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 over raw body; delivery ID idempotency; 1 MB body cap; per-IP webhook rate limit | Implemented (Phases 5/15) |
 | B8 | GitHub logs → redaction/storage/parser | Untrusted bytes; bounded download, control-sequence stripping and secret redaction before storage; deterministic bounded parser; frontend renders as escaped text | Implemented Phases 6-12 |
-| B9 | Containers → host | Docker isolation; app containers non-root (uid 10001/101), read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, no socket/bind mounts; datastores internal-only | Implemented for app containers (Phase 17); Trivy/digest pinning and stateful container hardening **Planned** |
+| B9 | Containers → host | Docker isolation; app containers non-root (uid 10001/101), read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, no socket/bind mounts; datastores internal-only; CI builds both images and fails on fixable HIGH/CRITICAL Trivy findings | Implemented for app containers (Phases 17/18); image signing/digest pinning and stateful container hardening **Planned** |
 
 ## 4. Attacker capabilities
 
@@ -683,13 +689,26 @@ Planned / Accepted.
 - **Component:** Python dependencies, npm packages, GitHub Actions.
 - **Scenario:** malicious or vulnerable package executes in the API/worker.
 - **Impact:** full application compromise.
-- **Mitigation:** `uv.lock` / `package-lock.json`; Dependabot; `pip-audit`,
-  `npm audit`, Trivy; pin GitHub Actions to commit SHAs; least-privilege
-  `GITHUB_TOKEN`.
-- **Verification test:** CI jobs fail on high/critical findings.
-- **Status:** **Partial.** Lockfile exists; no CI scanning yet.
-  `pytest` was upgraded to 9.2.0 (fixes `PYSEC-2026-1845`); `cryptography`
-  upgraded to 50.0.2; `pip-audit` reports no known vulnerabilities.
+- **Mitigation:** `uv.lock` / `package-lock.json`; Dependabot; CI jobs for
+  `pip-audit`, `npm audit`, Bandit, Semgrep, Gitleaks and Trivy image scans;
+  all GitHub Actions pinned to full commit SHAs; scanner images pinned by
+  digest; least-privilege `GITHUB_TOKEN` (`contents: read`), no
+  `pull_request_target`, `persist-credentials: false`, no repository secrets.
+- **Verification test:** CI jobs fail on security/high/critical findings;
+  `backend/tests/unit/test_ci_config.py` guards pinned refs, permissions,
+  triggers, fail-closed scan flags, gitleaks allowlist scope and Dependabot
+  coverage; `actionlint` validates the workflow.
+- **Status:** **Implemented — Phase 18** with residual supply-chain gaps.
+  Lockfiles exist; `pytest` was upgraded to 9.2.0 (fixes `PYSEC-2026-1845`);
+  `cryptography` was upgraded to 50.0.2; `pip-audit`, `npm audit`, Bandit and
+  Semgrep report clean; Gitleaks full-history scan reports no leaks after a
+  narrow test-fixture allowlist; Trivy reports 0 fixable HIGH/CRITICAL
+  findings on both built images; Dependabot is configured. **Gaps:** branch
+  protection/required checks, dependency-review action, CodeQL/secret scanning
+  and push protection are **Planned** (require repository settings/admin);
+  base/service images are not digest-pinned; no image signing/attestation or
+  registry publishing; CI runs were not observable from local tooling until
+  after push (recorded in `docs/ci-cd/README.md`).
 
 ### T18 — Over-privileged containers (Elevation of privilege) — Medium
 
@@ -701,8 +720,11 @@ Planned / Accepted.
   with explicit tmpfs; `cap_drop: ALL`; no `privileged`; no Docker socket;
   internal network; least-privilege runtime DB role; restrictive frontend CSP;
   Trivy scan in CI; digest-pinned base images.
-- **Verification test:** `docker inspect` assertions in CI; Trivy report.
-- **Status:** **Implemented — Phase 17** for the application containers with
+- **Verification test:** `docker inspect` assertions and Playwright/DB probes
+  recorded in `docs/deployment/README.md`; static invariants in
+  `backend/tests/unit/test_deployment_config.py`; Trivy HIGH/CRITICAL image
+  scan and CycloneDX SBOM generation in CI (`Container build and scan`).
+- **Status:** **Implemented — Phases 17/18** for the application containers with
   residual gaps. `backend/Dockerfile` and `frontend/Dockerfile` are multi-stage
   from locked dependencies; runtime users are uid `10001` and unprivileged
   nginx uid `101`; `docker-compose.prod.yml` sets `read_only: true`,
@@ -715,9 +737,13 @@ Planned / Accepted.
   revoked); nginx sets CSP/security headers and blocks `/metrics`. Verified on
   2026-12-26 with `docker inspect`, HTTP probes and privilege probes (see
   docs/deployment/README.md); static config invariants are covered by
-  `backend/tests/unit/test_deployment_config.py`. **Gaps:** Trivy/SBOM/signing
-  and digest pinning are **Planned** for Phase 18 CI (no local Trivy; Docker
-  Scout requires a Docker ID login); PostgreSQL/Redis still run official
+  `backend/tests/unit/test_deployment_config.py`. Phase 18 removed `pip` and
+  its vendored packages from the backend runtime, moved the frontend to
+  `nginxinc/nginx-unprivileged:1.30.6-alpine` with unused modules removed and
+  build-time Alpine upgrades (nginx 1.30.9), and added CI Trivy scanning
+  (0 fixable HIGH/CRITICAL findings locally) and CycloneDX SBOM artifacts.
+  **Gaps:** image signing/attestation, digest pinning of base/service images
+  and registry publishing are **Planned**; PostgreSQL/Redis still run official
   images without read-only rootfs/`cap_drop`; no TLS to PostgreSQL/Redis; no
   secret manager; no public TLS proxy was provisioned or tested.
 
@@ -849,7 +875,7 @@ Planned / Accepted.
 | T11 | Token exposed to browser | High | **Implemented** | 4 |
 | T13 | Unbounded log processing | High | **Implemented** bounds (ingestion/parser/comparison/evidence/worker limits/retry/purge) | 6/7/8/9/10/11 |
 | T14 | Archive bomb / zip slip | High | Mitigated by design (no archives) | 6 |
-| T17 | Supply-chain compromise | High | Partial | 2/10 |
+| T17 | Supply-chain compromise | High | **Implemented — Phase 18** with residual gaps (CI scans, Dependabot, SHA-pinned Actions; branch protection/signing/digest pinning planned) | 2/10/18 |
 | T19 | Prompt injection | High | Partial (deterministic parser/classifier/comparison/hypotheses; no LLM yet) | 10 |
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
@@ -857,7 +883,7 @@ Planned / Accepted.
 | T07 | Missing audit trail | Medium | **Implemented** (append-only audit rows for auth, membership, GitHub, workflow/log and investigation transitions; admin read endpoint; runtime DB role audit UPDATE/DELETE/TRUNCATE revoked; retention/owner-role gap pending) | 3/7/10/11/15/17 |
 | T15 | Unauthenticated DoS | Medium | **Implemented** (per-IP rate limits on auth/webhook/API + body cap + webhook HMAC + post-commit queue handoff; no edge WAF or per-tenant quota) | 15 |
 | T16 | SQL injection | Medium | Implemented by construction | - |
-| T18 | Container privilege | Medium | **Implemented** (app containers non-root/read-only/cap_drop ALL/no-new-privileges, internal datastores, least-privilege DB role; Trivy/digest pinning and stateful container hardening pending) | 17 |
+| T18 | Container privilege | Medium | **Implemented** (app containers non-root/read-only/cap_drop ALL/no-new-privileges, internal datastores, least-privilege DB role, CI Trivy scan/SBOM; image signing/digest pinning and stateful container hardening pending) | 17/18 |
 | T20 | Malicious agent skill | Medium | Partial | now |
 | T12 | Health/docs/metrics disclosure | Low | **Implemented** (metrics disabled by default in production + bearer token when enabled; frontend nginx denies /metrics and only frontend loopback port is published; external ingress restriction pending) | 10/16/17 |
 | T24 | Metrics/log telemetry exposure or cardinality abuse | Medium | **Implemented** (bounded labels/cardinality, redacted logs, validated task correlation; no log shipping/worker metrics endpoint yet) | 16 |
@@ -876,6 +902,9 @@ Re-run this threat model when:
 - observability/retention behaviour changes (Phase 16: logs, metrics,
   `/metrics` access, task correlation),
 - container images or deployment topology change (Phase 17 built app images and
-  production Compose; re-review for future ingress/TLS proxy, image scanning,
-  secret manager or stateful container hardening),
+  production Compose; Phase 18 hardened images and added CI image scanning/SBOM;
+  re-review for future ingress/TLS proxy, secret manager or stateful container
+  hardening),
+- CI/CD workflows, pinned tooling or branch-protection/supply-chain controls
+  change (Phase 18),
 - any new external integration or data store is introduced.

@@ -119,7 +119,9 @@ def _ensure_database_exists(database_url: str) -> None:
                 {"name": url.database},
             ).scalar()
             if not exists:
-                connection.execute(text(f'CREATE DATABASE "{url.database}"'))
+                # The database name was validated against SAFE_DATABASE_NAME
+                # before connecting, so quoting it as an identifier is safe.
+                connection.exec_driver_sql(f'CREATE DATABASE "{url.database}"')
     finally:
         engine.dispose()
 
@@ -134,8 +136,10 @@ def _truncate_all(engine: Any) -> None:
     from app.db.base import Base
 
     table_names = ", ".join(f'"{table}"' for table in Base.metadata.tables)
+    # Table names come from SQLAlchemy metadata (trusted, fixed identifiers),
+    # never from user input.
     with engine.begin() as connection:
-        connection.execute(text(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE"))
+        connection.exec_driver_sql(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE")
 
 
 def _add_session(

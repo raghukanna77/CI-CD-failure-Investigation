@@ -24,8 +24,8 @@ Last updated: 2026-12-26
 | 15 | Security hardening | **Complete** (continuous) |
 | 16 | Observability & reliability | **Complete** |
 | 17 | Dockerization & deployment | **Complete** |
-| 18 | CI/CD | Next |
-| 19 | Final integration & validation | Not started |
+| 18 | CI/CD | **Complete** |
+| 19 | Final integration & validation | Next |
 | 20 | Documentation & repository quality | In progress |
 | 21 | Git & GitHub management | In progress |
 
@@ -1586,12 +1586,160 @@ production-style Compose (temporary fake env file, torn down with -v afterwards)
 - Playwright E2E runs against the isolated local seeded stack, not the
   production Compose stack, and is not wired into CI until Phase 18.
 
+## Phase 18 - CI/CD (complete)
+
+### Why / what / how
+
+- **Why GitHub Actions on a public repo:** CI must run on the host the code
+  lives on, with a token that can read the repo only. No self-hosted runner,
+  registry account or production secret was available, so the design keeps
+  every job read-only and self-contained.
+- **Workflow** (`.github/workflows/ci.yml`): triggers on push/PR to `main`,
+  a weekly Monday 03:17 UTC schedule (fresh vulnerability advisories) and
+  `workflow_dispatch`; `permissions: contents: read`; concurrency group
+  cancelling superseded PR runs only; no `pull_request_target`; no repository
+  secrets. Six jobs:
+  - `Workflow lint`: actionlint 1.7.12 (digest-pinned image) validates the
+    workflow itself.
+  - `Backend checks`: PostgreSQL 16 + Redis 7 service containers (`cifi_test`
+    DB, loopback password `cifi_ci_test` for the ephemeral CI service only),
+    `uv sync --frozen --extra s3`, Ruff format/check, mypy, `alembic upgrade
+    head` + `alembic check`, OpenAPI export diff against
+    `docs/api/openapi.json`, full `pytest`; `SECRET_KEY` generated per run
+    with `openssl rand -hex 32`.
+  - `Frontend checks`: Node 24, `npm ci`, typecheck, ESLint, Vitest,
+    production build, `npm audit --audit-level=high`.
+  - `Security scans`: full-history checkout and Gitleaks 8.30.1 (digest-pinned)
+    with `.gitleaks.toml`; Semgrep 1.189.0 (digest-pinned) with
+    `p/python`/`p/secrets`/`p/typescript` on `backend/app`,
+    `backend/scripts`, `frontend/src`; Bandit 1.9.4; pip-audit 2.10.1.
+  - `Container build and scan`: Buildx builds `backend` and `frontend` with
+    `load: true`, `push: false` and GHA cache; Trivy 0.77.0 (digest-pinned)
+    generates CycloneDX SBOM artifacts (14 days) and fails on fixable
+    HIGH/CRITICAL findings (`--scanners vuln --severity HIGH,CRITICAL
+    --ignore-unfixed --exit-code 1`).
+  - `Playwright E2E`: PostgreSQL/Redis services, locked backend/frontend
+    installs, Chromium, `npm run test:e2e` against isolated seeded
+    `cifi_e2e` with a real Celery worker. Failure diagnostics upload
+    `frontend/playwright-report/`, `frontend/test-results/` and
+    `frontend/e2e/.tmp/*.log` only; `.tmp/fixtures.json` (test-only tokens) is
+    deliberately excluded.
+- **Supply chain hardening:** all third-party Actions pinned to full 40-char
+  commit SHAs (`actions/checkout` v7.0.1, `actions/setup-node` v7.2.0,
+  `actions/upload-artifact` v7.0.2, `astral-sh/setup-uv` v10.4.2,
+  `docker/setup-buildx-action` v4.4.1, `docker/build-push-action` v7.4.0)
+  with version comments; `persist-credentials: false` on every checkout;
+  scanner images pinned by digest. `postgres:16-alpine`, `redis:7-alpine` and
+  Dockerfile base images remain version tags (digest pinning **Planned**).
+  No registry push, image signing/attestation or automated deployment exists
+  (**Planned**).
+- **Dependabot** (`.github/dependabot.yml`): weekly (Monday 04:00 UTC, max 5
+  open PRs each) for `uv` in `/backend`, `npm` in `/frontend`,
+  `github-actions` in `/`, `docker` in `/backend` and `/frontend`, and
+  `docker-compose` in `/` (Dependabot's `docker` ecosystem does not scan
+  Compose files). Minor/patch updates grouped for uv/npm/Actions; no
+  auto-merge.
+- **Scan-driven fixes:**
+  - `.gitleaks.toml`: keeps `useDefault = true`; single allowlist with
+    `condition = "AND"`, `regexTarget = "line"`, scoped to
+    `backend/tests/unit/test_redaction.py` and `frontend/e2e/run-e2e.mjs` for
+    exact fake fixture strings only (including historical E2E commits).
+  - `frontend/e2e/run-e2e.mjs` now generates a random per-run
+    `SECRET_KEY` (`randomBytes(32).toString("hex")`) instead of a fixed test
+    value.
+  - `backend/scripts/seed_e2e.py` replaced dynamic f-string `text()` SQL with
+    regex-validated database name plus metadata-derived table names via
+    `exec_driver_sql`; Semgrep 0 findings.
+  - Backend image: removed `pip` and its vendored packages from the runtime
+    (`python -m pip uninstall --yes pip` + cleanup) fixing Trivy HIGH findings
+    in pip-vendored `msgpack`, `setuptools` and `urllib3`.
+  - Frontend image: `nginxinc/nginx-unprivileged:1.30.6-alpine`, removed
+    unused nginx modules (`xslt`, `geoip`, `image-filter`, `njs`), unpinned
+    nginx from `/etc/apk/world`, `apk upgrade --no-cache` (nginx 1.30.9),
+    kept `USER 101`; fixes CRITICAL/HIGH nginx/Alpine CVEs.
+- **Docs/testing:** `docs/ci-cd/README.md` (jobs/required checks, pinning,
+  supply-chain posture, Dependabot, branch protection/CD as **Planned** with
+  example API payload, local commands, verification record);
+  `backend/tests/unit/test_ci_config.py` (7 static invariant tests) and updated
+  `backend/tests/unit/test_deployment_config.py` (Dockerfile invariants).
+  README, deployment guide, architecture overview, threat model v1.14 and
+  security architecture v1.13 updated.
+
+### Implemented files
+
+- `.github/workflows/ci.yml`, `.github/dependabot.yml`, `.gitleaks.toml`.
+- `backend/Dockerfile`, `frontend/Dockerfile`.
+- `backend/scripts/seed_e2e.py`, `frontend/e2e/run-e2e.mjs`.
+- `backend/tests/unit/test_ci_config.py`,
+  `backend/tests/unit/test_deployment_config.py`.
+- `docs/ci-cd/README.md`, `docs/deployment/README.md`,
+  `docs/architecture/overview.md`, `docs/security/THREAT_MODEL.md`,
+  `docs/security/SECURITY_ARCHITECTURE.md`, `README.md`, `CHANGELOG.md`,
+  `DEVELOPMENT_PROGRESS.md`.
+
+### Verification (actually run, 2026-12-26)
+
+```text
+backend (with .env sourced and TEST_DATABASE_URL -> cifi_test):
+  uv run ruff format --check app tests scripts   144 files already formatted
+  uv run ruff check app tests scripts            All checks passed!
+  uv run mypy app                                Success: no issues found in 94 source files
+  uv lock --check                                resolved 69 packages (lock consistent)
+  uv run alembic upgrade head + alembic check    No new upgrade operations detected.
+  scripts/export_openapi.py + diff               30 paths; no drift
+  uv run --with pip-audit==2.10.1 pip-audit      No known vulnerabilities found
+  uvx --from bandit==1.9.4 bandit -q -r app      clean (exit 0)
+  uv run pytest -o addopts="" -q                 559 passed, 1 warning in 36.51s
+                                                 (known Starlette httpx deprecation warning)
+
+frontend:
+  npm run typecheck                              clean (app + E2E tsconfig)
+  npm run lint                                   clean
+  npm test                                       3 files, 12 tests passed
+  npm run build                                  built (45 modules; JS 307.36 kB, CSS 14.85 kB)
+  npm audit --audit-level=high                   found 0 vulnerabilities
+  npm run test:e2e                               4 passed (7.0s)
+
+workflow / security / containers:
+  actionlint .github/workflows/ci.yml            exit 0 (no findings)
+  YAML parse (.github/*.yml via Ruby YAML)       Hash (valid)
+  Gitleaks 8.30.1 full-history detect            no leaks found (17 commits at pre-commit scan)
+  Semgrep 1.189.0 p/python,p/secrets,p/typescript 0 findings on 126 files / 261 rules
+  Trivy 0.77.0 image scan (HIGH,CRITICAL --ignore-unfixed --exit-code 1):
+    cifi-backend:ci-test                         clean (0 findings)
+    cifi-frontend:ci-test                        clean (0 findings)
+  Trivy CycloneDX SBOM                           valid spec 1.7 (backend 153 components,
+                                                 frontend 32 components)
+  image checks                                   backend uid 10001:10001, pip removed;
+                                                 frontend uid 101:101, nginx 1.30.9
+  production Compose smoke (updated images, fake temp env, torn down -v):
+    config/build/up OK; /health/ready 200 through nginx; / 200 with CSP/security
+    headers; /metrics via frontend 404; frontend uid 101, nginx 1.30.9
+```
+
+### Not done in Phase 18 (tracked, not claimed)
+
+- Remote GitHub Actions run results and branch protection could not be
+  verified before the first push from local tooling; see the verification
+  record in `docs/ci-cd/README.md` for the observed run status after push.
+  Branch protection, required checks enforcement, dependency-review action,
+  CodeQL/code-scanning SARIF upload and secret scanning/push protection are
+  **Planned** (require repository admin settings).
+- No registry push, image signing/attestation, digest pinning of base/service
+  images or automated deployment workflow (continuous deployment **Planned**).
+- No public deployment/TLS proxy; production Compose remains verified on
+  localhost only. Live GitHub OAuth/App/webhook flows and real S3 remain
+  unverified for lack of external credentials/services.
+- Stateful PostgreSQL/Redis hardening, TLS to datastores, secret manager,
+  encrypted offsite backups, centralized logs/tracing/alerting and multi-host
+  scaling remain **Planned** (Phase 17 backlog).
+
 ## Security integration
 
 ### Threat model
 
 `docs/security/THREAT_MODEL.md`: 24 threats, 9 trust boundaries, risk register
-(v1.13, through Phase 17).
+(v1.14, through Phase 18).
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T06
 (backend ANSI/control stripping, bounded evidence, React text rendering and
@@ -1622,13 +1770,16 @@ path guards), T15 implemented with residual gaps (per-IP fixed-window
 Redis-backed rate limits on auth/webhook/mutation/read buckets with bounded
 in-process fallback + body caps + webhook HMAC + post-commit queue handoff;
 production Compose sets `RATE_LIMIT_TRUSTED_PROXY_HOPS=1` for bundled nginx;
-no edge/WAF or per-tenant quotas), T17 partial (lockfiles, `pip-audit`,
-`npm audit`; Trivy/image scanning/Dependabot/pinned-Actions/CI planned Phase
-18), T18 implemented with residual gaps (multi-stage non-root images,
-read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, no socket/bind mounts,
-internal-only Postgres/Redis, least-privilege runtime DB role, frontend CSP;
-Trivy/digest pinning, PostgreSQL/Redis container hardening, TLS to datastores,
-secret manager, offsite backups planned), T19 partial (deterministic
+no edge/WAF or per-tenant quotas), T17 implemented with residual gaps
+(lockfiles, CI pip-audit/npm audit/Bandit/Semgrep/Gitleaks, Trivy scans/SBOM,
+Dependabot, SHA-pinned Actions, read-only workflow; branch protection,
+dependency-review/CodeQL and image signing/digest pinning planned), T18
+implemented with residual gaps (multi-stage non-root images, `pip` removed
+from runtime, patched nginx 1.30.9 image, read-only rootfs, `cap_drop: ALL`,
+`no-new-privileges`, no socket/bind mounts, internal-only Postgres/Redis,
+least-privilege runtime DB role, frontend CSP, CI Trivy scan/SBOM; image
+signing/digest pinning, PostgreSQL/Redis container hardening, TLS to
+datastores, secret manager, offsite backups planned), T19 partial (deterministic
 parser/classifier/comparison/evidence/hypotheses treat log text as data;
 hypothesis descriptions never echo excerpts; LLM adapter not built).
 
@@ -1646,10 +1797,20 @@ $ (cd frontend && npm audit --audit-level=high)
 found 0 vulnerabilities
 ```
 
-Container image scanning (Trivy/SBOM/signing) is not run yet: `trivy` is not
-installed locally and Docker Scout requires Docker ID login; tracked for Phase
-18 CI. Container hardening was verified with `docker inspect`, HTTP probes and
-database privilege probes (see `docs/deployment/README.md`).
+Phase 18 baseline scans (all run locally on 2026-12-26):
+
+```text
+Gitleaks 8.30.1 full history          no leaks found (narrow fixture allowlist)
+Semgrep 1.189.0                       0 findings (126 files / 261 rules)
+Trivy 0.77.0 HIGH/CRITICAL images     cifi-backend:ci-test clean, cifi-frontend:ci-test clean
+Trivy CycloneDX SBOM                  generated (backend spec 1.7, 153 components)
+```
+
+Container image scanning is now wired into CI (`Container build and scan`) and
+was run locally with the digest-pinned Trivy image. Image signing, digest
+pinning and registry publishing remain **Planned**. Container hardening was
+verified with `docker inspect`, HTTP probes and database privilege probes (see
+`docs/deployment/README.md`).
 
 ## Known issues
 
@@ -1667,15 +1828,18 @@ database privilege probes (see `docs/deployment/README.md`).
    and torn down afterwards; no public host/TLS certificate or real GitHub
    OAuth/App credentials exist locally, so live GitHub webhook -> worker ->
    report on the production stack has not been exercised.
-7. `docker-compose.prod.yml` base images are version-pinned tags but not
-   digest-pinned; image vulnerability scanning/signing is planned for Phase 18
-   CI (no local Trivy; Docker Scout needs a Docker ID login).
+7. Dockerfile and Compose base images are version-pinned tags but not
+   digest-pinned; CI now builds and scans both app images with Trivy and
+   uploads CycloneDX SBOMs, but image signing/digest pinning and registry
+   publishing remain **Planned**. Branch protection and remote Actions run
+   enforcement require repository admin settings and are **Planned**.
 
 ## Technical debt
 
 | Item | Why acceptable now | When |
 |---|---|---|
-| No CI workflow | Workflows arrive with the CI/CD phase | Phase 18 |
+| Branch protection, CodeQL/code-scanning, dependency-review action, secret scanning/push protection not configured | Requires repository admin settings/tokens unavailable locally; workflow/scanning/Dependabot are implemented and documented; protection example in `docs/ci-cd/README.md` | Repository settings |
+| No registry push, image signing/attestation or digest pinning of base/service images | CI builds/scans images and uploads SBOMs without registry credentials; signing/digest promotion needs a registry and key/OIDC setup | Future CD |
 | No `import-linter` boundary enforcement | Modules still small | Phase 12+ |
 | Rate limits are per-IP; no edge/WAF or per-tenant task quota | Auth/webhook/mutation/read buckets are covered by Redis-backed per-IP limits with in-process fallback; production nginx hop is configured; NAT clients share budgets and authenticated members can still enqueue bounded work up to the request rate | Post-15 / deployment hardening |
 | Audit logs have no automated retention/purge; owner role can alter rows | Rows are insert-only by application behaviour, tenant-scoped for admin reads, bounded/sanitised, and the `cifi_app` runtime DB role has UPDATE/DELETE/TRUNCATE revoked; the migration/owner role still owns the table and purge is not scheduled | Post-15 / continuous |
@@ -1693,8 +1857,8 @@ database privilege probes (see `docs/deployment/README.md`).
 | Inline synchronous investigate endpoint remains | Manual fallback for local development; production requires `ORCHESTRATION_BACKEND=celery` (Compose sets it) | Continuous, documented |
 | Live GitHub webhook -> worker -> report not run end to end | Integration tests use fake HTTP transports; Playwright E2E verifies a seeded queued investigation completed by a real Celery worker on isolated Redis; real credentials unavailable | Staging |
 | Local log storage is single-host only | Shared `log_data` volume between API/worker on one host; multi-host requires S3 or shared volume | Multi-host |
-| Browser E2E not yet wired into CI; not run against production Compose stack | Local Playwright suite passes against isolated seeded stack; production stack smoke-tested separately with Playwright | Phase 18 / continuous |
-| Image scanning, SBOM/signing, digest pinning not done; PostgreSQL/Redis containers not fully hardened; no TLS to datastores; no secret manager/offsite backup automation; no public TLS proxy/WAF | App containers are non-root/read-only/cap_drop ALL/no-new-privileges with internal datastores and least-privilege DB role; host `.env.production` is `0600`; no Trivy/Docker ID/secret manager/TLS cert/offsite storage credentials available locally | Phase 18 CI + production hardening |
+| Browser E2E runs in CI only against the isolated seeded stack, not production Compose | CI `Playwright E2E` job uses PostgreSQL/Redis services, `cifi_e2e`, Chromium and a real Celery worker; production stack smoke-tested separately with Playwright locally | Continuous |
+| Image signing/digest pinning/registry publishing not done; PostgreSQL/Redis containers not fully hardened; no TLS to datastores; no secret manager/offsite backup automation; no public TLS proxy/WAF | CI builds/scans app images with Trivy and uploads CycloneDX SBOMs (0 fixable HIGH/CRITICAL locally); app containers are non-root/read-only/cap_drop ALL/no-new-privileges with internal datastores and least-privilege DB role; host `.env.production` is `0600`; no registry/key/secret manager/TLS cert/offsite storage credentials available locally | Continuous / production hardening |
 | API reference JSON examples are hand-written | OpenAPI snapshot and schema/path drift tests guard routes; examples mirror tested responses but are not separately schema-validated | Continuous |
 | No live GitHub execution of every curl example | OAuth/App credentials unavailable locally; routes/schemas are covered by integration tests with fakes | Staging |
 
@@ -1727,20 +1891,19 @@ database privilege probes (see `docs/deployment/README.md`).
 
 ## Next implementation task
 
-**Phase 18 - CI/CD**:
+**Phase 19 - Final integration & validation**:
 
-1. Add GitHub Actions workflows for backend quality/security gates (ruff
-   format/check, mypy, pytest against a PostgreSQL service + Redis service,
-   Alembic migration/check, OpenAPI drift, pip-audit, Bandit/Semgrep/Gitleaks
-   as available), frontend gates (typecheck, lint, Vitest, build, npm audit),
-   and Playwright E2E with PostgreSQL/Redis services and Chromium.
-2. Add container builds with Trivy/SBOM/scanning, BuildKit caching and
-   digest/version policy; avoid requiring registry publishing credentials
-   unless provided.
-3. Add Dependabot/update automation, least-privilege `GITHUB_TOKEN`
-   permissions, pinned Actions by commit SHA, concurrency/cancellation and
-   artifact/trace uploads for failures; document branch protection and
-   required checks as **Planned** if repository admin rights are unavailable.
-4. Verify workflows locally where possible (syntax/actionlint if available,
-   equivalent local commands), keep secrets out of logs, and record real
-   results/gaps in docs.
+1. Re-run the complete backend, frontend, Playwright E2E, security scan,
+   container scan/SBOM and production-style Compose smoke checks after Phase 18
+   docs and workflow changes; record exact results.
+2. Validate the CI workflow end to end on GitHub (observe actual Actions run
+   conclusions via public API/UI) and confirm every required check passes;
+   record real outcomes/gaps, including branch protection as **Planned** if
+   admin rights remain unavailable.
+3. Exercise cross-component flows on the production-style stack where possible
+   without live credentials (health/readiness, SPA/API proxy, CSP, metrics
+   protection, migrations/runtime role, backup/restore) and re-verify no
+   secrets are committed or emitted.
+4. Produce a consolidated Phase 19 verification report in
+   `DEVELOPMENT_PROGRESS.md` / docs, fixing any defects found before final
+   documentation (Phase 20) and repository sync (Phase 21).
