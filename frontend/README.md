@@ -96,8 +96,11 @@ through `e2e/run-e2e.mjs`:
    (both gitignored).
 
 Tests never call live GitHub, so OAuth login and real GitHub sync are covered
-by backend integration tests with injected HTTP transports only. The suite does
-not verify production static hosting/CSP (Phase 17) or CI wiring (Phase 18).
+by backend integration tests with injected HTTP transports only. CI runs this
+suite automatically in the `Playwright E2E` job; production static
+hosting/CSP is checked separately by the deployment-stack smoke (unauthenticated
+login/CSP browser check), while the full authenticated suite runs against the
+isolated stack rather than production Compose.
 
 Component and API-client tests under `npm test` remain fast Vitest + jsdom +
 Testing Library tests with a mocked `fetch` boundary.

@@ -481,3 +481,18 @@ versioning follows [Semantic Versioning](https://semver.org/).
   public host/TLS/WAF, branch protection, registry upload/signing/digest
   pinning/CD, stateful container hardening, secret manager, offsite backups
   and centralized observability.
+
+### Phase 20 - Documentation & repository quality
+
+- Added `CONTRIBUTING.md`, `SECURITY.md` and `.editorconfig` for contributor
+  workflow, private vulnerability reporting and consistent editing defaults.
+- Added `backend/tests/unit/test_repo_docs_quality.py` checking required repo
+  documents, relative Markdown links and balanced code fences across project
+  docs.
+- Fixed broken ADR links in `docs/architecture/overview.md`, refreshed
+  architecture non-decision/scaling notes to the current topology, updated
+  README status/documentation index/license note, corrected frontend README
+  E2E/CI wording, and refreshed `docs/security/SKILLS.md` for the installed
+  workflows and Strix prerequisites.
+- Documented that no open-source license has been selected yet (owner
+  decision); no application code changed.

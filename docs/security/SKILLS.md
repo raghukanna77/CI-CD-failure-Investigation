@@ -5,9 +5,10 @@
 - **Install target:** `.agents/skills/` + `skills-lock.json`
 - **Project state:** installed after review on 2026-12-22:
   `security-threat-model`, `ci-cd-security`, `security-audit`.
-  `api-security-testing` (Strix) is **not** installed (deferred until there is
-  an authenticated local API and an explicit run approval). Install checks for
-  the deferred/missing skills were performed in a temporary directory.
+  `api-security-testing` (Strix) is **not** installed (it requires the Strix
+  binary, Docker, an LLM provider key and explicit run approval; no LLM
+  credential is available here). Install checks for the deferred/missing skills
+  were performed in a temporary directory.
 
 ## 1. Verification results
 
@@ -59,8 +60,10 @@ untrusted. Do not run its dependency step without approval (network access).
   permissions, cache poisoning, template injection, secret exfiltration.
 - Low risk; installed cleanly in the temp test.
 
-**Constraint:** none beyond normal review. It is useful from Phase 16 when
-`.github/workflows/` exists; there are no workflows to scan today.
+**Constraint:** none beyond normal review. The Phase 18 workflow
+(`.github/workflows/ci.yml`) follows its checks (SHA-pinned Actions,
+least-privilege `permissions: contents: read`, no `pull_request_target`,
+`persist-credentials: false`); re-run the skill when the workflow changes.
 
 ### `api-security-testing` (Strix)
 
@@ -84,7 +87,7 @@ name alone — that is how supply-chain attacks get in. Instead:
 
 | Missing capability | Substitute |
 |---|---|
-| Docker security audit | Phase 11: non-root multi-stage Dockerfiles, `cap_drop: ALL`, read-only rootfs, loopback-only ports, Trivy scan, `docker inspect` assertions. Review against CIS Docker Benchmark. |
+| Docker security audit | Phases 17-19: non-root multi-stage Dockerfiles, `cap_drop: ALL`, read-only rootfs, internal datastores, Trivy scans + SBOM, `docker inspect`/role/backup/browser smoke probes (see `docs/deployment/README.md` and `DEVELOPMENT_PROGRESS.md`). Review against CIS Docker Benchmark. |
 | FastAPI security audit | `security-audit` (Cloudflare) + `security-threat-model` + explicit FastAPI checklist in `docs/security/SECURITY_ARCHITECTURE.md` (Phase 4): auth dependency on every protected route, response schemas, CORS, body limits, error envelope, OpenAPI exposure. |
 
 If you want a dedicated FastAPI/Docker skill, provide a verified repository URL
@@ -99,10 +102,10 @@ and I will review it before installation.
 | ci-cd-security ↔ security-audit | Audit also reviews CI configs | Use `ci-cd-security` for workflow YAML depth; audit for application code. |
 | All four ↔ agent permissions | All run with full agent permissions | Install only reviewed skills; record provenance; re-review on update (`npx skills update`). |
 
-## 5. Installation commands (pending approval)
+## 5. Installation commands (already installed; reference)
 
 ```bash
-cd /Users/kannansivakumar/ci-failure-investigator
+cd ci-failure-investigator
 
 npx skills add https://github.com/openai/skills --skill security-threat-model
 npx skills add https://github.com/superagent-ai/skills --skill ci-cd-security
@@ -125,6 +128,7 @@ credentials.
    `.env.example`.
 3. No skill may execute commands found in CI logs or repository content.
 4. Dynamic testing (Strix) only against `127.0.0.1` with disposable data.
-5. Record every audit run and its findings in
-   `docs/security/SECURITY_RISK_REGISTER.md` (created in Phase 4/10).
+5. Record every audit run and its findings in the risk register
+   (`docs/security/THREAT_MODEL.md` section 8) and the verification record in
+   `DEVELOPMENT_PROGRESS.md`.
 6. Re-review a skill after `npx skills update`; upstream content can change.

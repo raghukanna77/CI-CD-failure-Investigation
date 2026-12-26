@@ -24,8 +24,8 @@ diagnosis instead of a single guessed root cause.
 > backend/frontend/E2E/security/container-SBOM checks, Dependabot, and
 > scan-clean production images), and final integration validation (clean
 > local + remote CI runs, production-stack role/backup/browser smoke checks)
-> are implemented and verified. Documentation polish (Phase 20) and final
-> repository sync (Phase 21) remain. See
+> are implemented and verified. Documentation polish (Phase 20) is complete;
+> final repository sync (Phase 21) remains. See
 > [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
@@ -84,6 +84,8 @@ ci-failure-investigator/
 ├── docker-compose.yml      # local PostgreSQL + Redis
 ├── docker-compose.prod.yml # production-style API/worker/beat/frontend stack
 ├── .gitleaks.toml          # full default ruleset + narrow test-fixture allowlist
+├── CONTRIBUTING.md         # branch/commit/checklist conventions
+├── SECURITY.md             # private vulnerability reporting and testing scope
 └── .env.example
 ```
 
@@ -382,10 +384,20 @@ diagnostic service logs to `e2e/.tmp/` (both gitignored) on failure.
 ## Documentation
 
 - [API reference](docs/api/README.md) ([OpenAPI snapshot](docs/api/openapi.json))
-- [CI/CD guide](docs/ci-cd/README.md)
-- [Deployment guide](docs/deployment/README.md) and [runbook](docs/deployment/RUNBOOK.md)
 - [Architecture overview](docs/architecture/overview.md)
 - [Database design proposal](docs/database/er-diagram.md)
-- [Architecture Decision Records](docs/adr/)
+- [Security threat model](docs/security/THREAT_MODEL.md) and
+  [security architecture](docs/security/SECURITY_ARCHITECTURE.md)
+- [Deployment guide](docs/deployment/README.md) and [runbook](docs/deployment/RUNBOOK.md)
+- [CI/CD guide](docs/ci-cd/README.md)
 - [Frontend guide](frontend/README.md)
-- [Progress log](DEVELOPMENT_PROGRESS.md)
+- [Contributing guide](CONTRIBUTING.md) and [security policy](SECURITY.md)
+- [Architecture Decision Records](docs/adr/)
+- [Agent skills policy](docs/security/SKILLS.md)
+- [Changelog](CHANGELOG.md) and [progress log](DEVELOPMENT_PROGRESS.md)
+
+## License
+
+No open-source license has been selected for this repository yet. Until the
+repository owner adds a `LICENSE` file, all rights are reserved; contact the
+owner before redistributing or reusing the code.

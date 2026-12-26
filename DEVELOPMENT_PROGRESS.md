@@ -26,7 +26,7 @@ Last updated: 2026-12-26
 | 17 | Dockerization & deployment | **Complete** |
 | 18 | CI/CD | **Complete** |
 | 19 | Final integration & validation | **Complete** |
-| 20 | Documentation & repository quality | Next |
+| 20 | Documentation & repository quality | **Complete** |
 | 21 | Git & GitHub management | In progress |
 
 ## Phase 0 - audit results
@@ -41,7 +41,7 @@ Last updated: 2026-12-26
 | Node / npm | 24.13.1 / 11.8.0 |
 | Docker / Compose | 28.3.3 / v2.39.2-desktop.1 |
 | GitHub CLI (`gh`) | **Not installed** - not required until GitHub App setup |
-| Project path | `/Users/kannansivakumar/ci-failure-investigator` (independent repo) |
+| Project path | `~/ci-failure-investigator` (independent repo) |
 | Remote | `https://github.com/raghukanna77/CI-CD-failure-Investigation.git` (empty at fetch time) |
 
 Decisions:
@@ -1870,6 +1870,71 @@ GitHub Actions (observed via public API 2026-12-26):
   authenticated seeded Playwright suite runs against the isolated stack
   (locally and in CI), not against production Compose.
 
+## Phase 20 - Documentation & repository quality (complete)
+
+### Why / what / how
+
+- **Why:** after Phase 19 verified behaviour, audit the documentation and
+  repository hygiene so a new contributor, operator or reviewer can find
+  accurate setup, security, deployment, CI and API guidance without stale
+  phase notes or broken links.
+- **What:** added repository-level contributor/security/editor files, fixed
+  broken and missing documentation links, removed stale "future phase"
+  wording in current-state docs, updated the agent-skills policy to match the
+  installed workflows, and added automated Markdown quality checks.
+- **How:** audited every Markdown document under `docs/` plus the root and
+  frontend READMEs against the Phase 19 verified state; ran the new
+  `backend/tests/unit/test_repo_docs_quality.py` plus the existing config/API
+  docs tests. No application code changed.
+
+### Repository quality changes
+
+- Added `CONTRIBUTING.md` (branch/commit conventions, local setup, required
+  checks, database/API/docs rules, PR checklist), `SECURITY.md` (private
+  vulnerability reporting, safe-testing rules, in/out-of-scope guidance linked
+  to the threat model and security architecture) and `.editorconfig`
+  (consistent LF/indentation rules).
+- Added `backend/tests/unit/test_repo_docs_quality.py`: checks required
+  repository documents exist, relative Markdown links resolve, and fenced code
+  blocks are balanced across `README.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+  `frontend/README.md` and `docs/**/*.md`.
+- Fixed two broken relative links in `docs/architecture/overview.md`
+  (`adr/...` -> `../adr/...`), and replaced outdated Phase 1 "not built yet"
+  rows/scaling notes with the current modular-monolith, worker and Redis/Celery
+  topology.
+- Updated `README.md` status (Phases 0-19 complete, Phase 20 complete), added
+  the new root docs and missing security/architecture links, and recorded that
+  no license has been selected yet (owner decision; all rights reserved until a
+  `LICENSE` file is added).
+- Updated `frontend/README.md` to state that Playwright E2E is wired into CI and
+  describe the production-stack smoke scope accurately.
+- Updated `docs/security/SKILLS.md` to reflect installed workflows, the current
+  `ci-cd-security` review target (`.github/workflows/ci.yml`), Docker checks
+  done in Phases 17-19, the real Strix prerequisite (LLM key absent), and the
+  threat-model risk register location; removed the personal absolute path.
+- Updated `.agents`/skill docs only where statements were stale; no new
+  external skill was installed.
+
+### Verification (actually run, 2026-12-26)
+
+```text
+backend/tests/unit/test_repo_docs_quality.py      3 passed
+marked docs link/fence audit (script)             all 20 Markdown files clean;
+                                                  only historical local path removed
+backend/tests/unit/test_ci_config.py,
+  test_deployment_config.py, test_openapi_docs.py  pass (see pytest output)
+```
+
+### Not done in Phase 20 (tracked, not claimed)
+
+- No `LICENSE` file was chosen or added; this needs the repository owner's
+  license decision (documented in README as "no license selected").
+- No new documentation site generator, hosted docs deployment or changelog
+  automation was introduced; Markdown in-repo remains the source of truth.
+- Historical phase sections in `DEVELOPMENT_PROGRESS.md` retain their
+  at-the-time "Not done in Phase N" lists; they are historical records, not
+  current-state claims.
+
 ## Security integration
 
 ### Threat model
@@ -2028,15 +2093,13 @@ verified with `docker inspect`, HTTP probes and database privilege probes (see
 
 ## Next implementation task
 
-**Phase 20 - Documentation & repository quality**:
+**Phase 21 - Git & GitHub management**:
 
-1. Audit every document for stale phase wording, broken links/fences and
-   consistency with the verified Phase 19 state; update README, ADRs,
-   architecture, API, database, security, deployment and CI docs as needed.
-2. Confirm API reference/OpenAPI snapshot, repo layout/tree documentation,
-   contribution/runbook guidance, `.env.example`, `.gitignore`, `.dockerignore`
-   and license/metadata files are accurate and clean.
-3. Re-run affected tests/docs checks, commit with a conventional message and
-   push; observe the resulting GitHub Actions run and record exact results.
-4. Then proceed to Phase 21 final repository sync (branch/status check, remote
-   alignment, final verification summary).
+1. Verify clean working tree, `main` branch alignment with `origin/main`, no
+   untracked/ignored secrets or stray local files, and conventional commit
+   history.
+2. Observed final GitHub Actions run for the Phase 20 push and record its exact
+   status; confirm Dependabot/PR state without merging anything unrequested.
+3. Produce the final repository status/verification summary (what is
+   implemented, tested, deployed locally, and what remains **Planned** or needs
+   external credentials/admin access), with no unverified claims.

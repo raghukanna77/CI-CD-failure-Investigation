@@ -12,20 +12,20 @@ while the domain is still being discovered. Package boundaries give most of the
 modularity benefit, and a module can be extracted into a service later if a real
 scaling or team boundary appears.
 
-See [ADR-0001](adr/0001-modular-monolith.md).
+See [ADR-0001](../adr/0001-modular-monolith.md).
 
 ## Backend modules
 
 | Package | Responsibility | Depends on |
 |---|---|---|
 | `app/api/` | HTTP transport: routing, status codes, error translation. No business logic. | `core`, `schemas`, `services` |
-| `app/api/v1/` | Versioned business API (`/api/v1`). Grows per phase. | `api`, `schemas`, `services` |
+| `app/api/v1/` | Versioned business API (`/api/v1`). | `api`, `schemas`, `services` |
 | `app/core/` | Settings, logging, application exceptions, FastAPI dependency adapters. | `db` (dependencies only) |
 | `app/db/` | Declarative base and engine/session factories. No FastAPI imports. | `core` |
-| `app/models/` | SQLAlchemy ORM entities (Phase 3). | `db` |
+| `app/models/` | SQLAlchemy ORM entities. | `db` |
 | `app/schemas/` | Pydantic wire contracts, separate from ORM models. | - |
 | `app/services/` | Use cases; owns transaction boundaries. | `db`, `models`, `repositories` |
-| `app/repositories/` | Query encapsulation for aggregates (Phase 3). | `models` |
+| `app/repositories/` | Tenant-scoped query encapsulation. | `models` |
 | `app/main.py` | Composition root: settings, engine lifecycle, routers, handlers. | everything |
 
 Allowed import direction:
@@ -139,25 +139,28 @@ would turn a short database outage into a crash loop.
 - **Not built yet:** centralized log shipping/retention, distributed tracing
   spans, an error-tracking SDK (no collector/credentials), worker HTTP metrics
   endpoints, and audit-log retention/purge. See
-  [ADR-0006](adr/0006-observability.md).
+  [ADR-0006](../adr/0006-observability.md).
 
-## Deliberate non-decisions (Phase 1)
+## Deliberate non-decisions
 
 | Not built | Why | Revisit |
 |---|---|---|
 | Async SQLAlchemy | Sync sessions run in FastAPI's threadpool; async adds test and reasoning complexity with no current benefit. | When concurrent log downloads dominate |
-| Redis / Celery | Nothing is long-running yet. | Phase 11 (webhook/log workers) |
-| Repository base class | No aggregate exists to justify it. | Phase 3 |
-| `/metrics` | Implemented Phase 16 as a dependency-free Prometheus text endpoint with bounded labels and production bearer-token/disabled-by-default guard. | Implemented Phase 16 |
-| Request-ID middleware | Useful, but not required by any current consumer. | Implemented Phase 1 |
+| Repository base class | Query modules are plain functions; no inheritance hierarchy is justified yet. | When multiple aggregates need shared query behaviour |
+| Microservices split | A modular monolith keeps transactions and local reasoning simple; API and Celery workers are already separate scalable processes. | When a module needs an independent scaling or release cadence |
 
-## Scaling path (future)
+## Scaling path
 
-1. Move log fetching/parsing to Celery workers (CPU/IO heavy, retryable).
-2. Read replicas for analytics queries.
-3. Partition `workflow_runs`/`evidence` by time if volume demands it.
-4. Extract the investigation engine into its own service only if it needs
-   independent scaling or a separate release cadence.
+- Log fetching, parsing, classification, comparison, evidence and hypothesis
+  generation run in Celery workers when `ORCHESTRATION_BACKEND=celery`;
+  PostgreSQL holds durable `investigation_jobs` and reports, while Redis is only
+  the broker and shared rate-limit store. API, worker and Beat are separate
+  processes sharing the `log_data` volume on a single host.
+- Future options: read replicas for analytics queries; partition
+  `workflow_runs`/`evidence` by time if volume demands it; use S3-compatible log
+  storage for multi-host deployments; extract the investigation engine into its
+  own service only if it needs independent scaling or a separate release
+  cadence.
 
 
 ## Frontend (Phase 12)
@@ -234,3 +237,12 @@ persistence and cancels superseded PR runs. `.github/dependabot.yml` covers
 `uv`, npm, GitHub Actions, Docker and Docker Compose manifests weekly.
 Branch protection/required-check enforcement and automated deployment are
 **Planned**; see [docs/ci-cd/README.md](../ci-cd/README.md).
+
+
+## Final integration validation (Phase 19)
+
+Phase 19 re-ran the complete local verification suite, observed successful
+remote GitHub Actions runs, and smoke-tested the production-style Compose stack
+including runtime-role probes, backup/restore and a Chromium login/CSP check.
+The consolidated matrix and remaining **Planned**/external gaps are recorded in
+[DEVELOPMENT_PROGRESS.md](../../DEVELOPMENT_PROGRESS.md) Phase 19.
