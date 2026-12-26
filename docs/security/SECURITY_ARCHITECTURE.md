@@ -940,8 +940,10 @@ Implementation assets and the full verified record are in
 - **Secret-scanning allowlist** (`.gitleaks.toml`): keeps the full default
   ruleset; a single `condition = "AND"`, `regexTarget = "line"` allowlist
   permits only exact fake credential fixtures in
-  `backend/tests/unit/test_redaction.py` and historical
-  `frontend/e2e/run-e2e.mjs` lines. The E2E runner now generates a random
+  `backend/tests/unit/test_redaction.py`, historical
+  `frontend/e2e/run-e2e.mjs` lines and one historical duplicated fixture line
+  in `backend/tests/unit/test_ci_config.py` (removed in a follow-up commit
+  after the first CI run flagged it). The E2E runner now generates a random
   per-run secret; `seed_e2e.py` uses validated/trusted `exec_driver_sql`
   instead of f-string SQL (Semgrep 0 findings).
 - **Dependency automation** (`.github/dependabot.yml`): weekly grouped

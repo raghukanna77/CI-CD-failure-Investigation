@@ -421,8 +421,10 @@ versioning follows [Semantic Versioning](https://semver.org/).
   (`/backend`, `/frontend`) and Docker Compose (`/`), max 5 open PRs each.
 - Security scan fixes: `.gitleaks.toml` (default ruleset plus a narrow
   `AND`/line-scoped allowlist for the exact fake credential fixtures in
-  `backend/tests/unit/test_redaction.py` and historical
-  `frontend/e2e/run-e2e.mjs`); E2E runner now generates a random per-run
+  `backend/tests/unit/test_redaction.py`, historical
+  `frontend/e2e/run-e2e.mjs`, and one historical duplicated fixture line in
+  `backend/tests/unit/test_ci_config.py` caught by the first CI run and
+  removed in a follow-up commit); E2E runner now generates a random per-run
   `SECRET_KEY`; `backend/scripts/seed_e2e.py` replaced dynamic f-string SQL
   with validated/trusted `exec_driver_sql` (Semgrep 0 findings).
 - Image hardening to start the container gate clean: `backend/Dockerfile`

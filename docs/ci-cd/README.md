@@ -50,8 +50,10 @@ LLM credentials are used.
   token.
 - Gitleaks runs over full history. `.gitleaks.toml` keeps the full default
   ruleset and allowlists only exact fake credential lines in
-  `backend/tests/unit/test_redaction.py` and `frontend/e2e/run-e2e.mjs`
-  (including historical commits before the E2E secret became random).
+  `backend/tests/unit/test_redaction.py`, historical
+  `frontend/e2e/run-e2e.mjs` (before the E2E secret became random), and one
+  historical duplicated fixture line in `backend/tests/unit/test_ci_config.py`
+  (the literal was removed in the follow-up commit; the first CI run caught it).
 - Semgrep runs with metrics disabled and an explicit rule set on application
   code and scripts; tests are intentionally outside its target paths.
 - Container scans fail the job on fixable HIGH/CRITICAL findings. SBOMs are

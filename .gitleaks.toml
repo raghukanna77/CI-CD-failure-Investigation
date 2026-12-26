@@ -1,7 +1,8 @@
 # Gitleaks configuration for CI Failure Investigator.
 # Keep the full default ruleset; allowlist only the exact fake credential
 # strings deliberately used to exercise redaction and the isolated E2E runner
-# (including their historical occurrences in earlier commits).
+# (including their historical occurrences in earlier commits), plus one
+# historical dummy string from a CI-config test that was removed.
 
 [extend]
 useDefault = true
@@ -13,6 +14,9 @@ regexTarget = "line"
 paths = [
   '(^|/)backend/tests/unit/test_redaction\.py$',
   '(^|/)frontend/e2e/run-e2e\.mjs$',
+  # Historical CI-config test duplicated one fake fixture string; the literal
+  # was removed in the follow-up commit but remains in git history.
+  '(^|/)backend/tests/unit/test_ci_config\.py$',
 ]
 regexes = [
   "API_KEY='abcdef123456'",

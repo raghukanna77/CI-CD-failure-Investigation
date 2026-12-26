@@ -136,7 +136,8 @@ def test_gitleaks_keeps_default_rules_and_narrowly_allowlists_test_fixtures() ->
     assert 'regexTarget = "line"' in config
     assert r"(^|/)backend/tests/unit/test_redaction\.py$" in config
     assert r"(^|/)frontend/e2e/run-e2e\.mjs$" in config
-    assert "API_KEY='abcdef123456'" in config
+    assert r"(^|/)backend/tests/unit/test_ci_config\.py$" in config
+    assert "regexes = [" in config
     assert "e2eSecretKey" in config
     assert "allowlist" in config.lower()
     assert ".env" not in config

@@ -1642,8 +1642,10 @@ production-style Compose (temporary fake env file, torn down with -v afterwards)
 - **Scan-driven fixes:**
   - `.gitleaks.toml`: keeps `useDefault = true`; single allowlist with
     `condition = "AND"`, `regexTarget = "line"`, scoped to
-    `backend/tests/unit/test_redaction.py` and `frontend/e2e/run-e2e.mjs` for
-    exact fake fixture strings only (including historical E2E commits).
+    `backend/tests/unit/test_redaction.py`, `frontend/e2e/run-e2e.mjs` and
+    `backend/tests/unit/test_ci_config.py` for exact fake fixture strings only
+    (including historical E2E commits and one historical dummy literal removed
+    from the CI-config test after the first CI run caught it).
   - `frontend/e2e/run-e2e.mjs` now generates a random per-run
     `SECRET_KEY` (`randomBytes(32).toString("hex")`) instead of a fixed test
     value.
@@ -1703,7 +1705,7 @@ frontend:
 workflow / security / containers:
   actionlint .github/workflows/ci.yml            exit 0 (no findings)
   YAML parse (.github/*.yml via Ruby YAML)       Hash (valid)
-  Gitleaks 8.30.1 full-history detect            no leaks found (17 commits at pre-commit scan)
+  Gitleaks 8.30.1 full-history detect            no leaks found (18 commits after follow-up)
   Semgrep 1.189.0 p/python,p/secrets,p/typescript 0 findings on 126 files / 261 rules
   Trivy 0.77.0 image scan (HIGH,CRITICAL --ignore-unfixed --exit-code 1):
     cifi-backend:ci-test                         clean (0 findings)
