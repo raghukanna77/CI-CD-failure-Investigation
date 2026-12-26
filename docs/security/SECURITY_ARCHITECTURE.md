@@ -945,8 +945,9 @@ Implementation assets and the full verified record are in
   `.tmp/fixtures.json`).
 - **Pinning:** every third-party Action is pinned to a full 40-char commit
   SHA with a version comment; Gitleaks, Semgrep, Trivy and actionlint images
-  are pinned by `@sha256:` digest. `postgres:16-alpine`/`redis:7-alpine` and
-  Dockerfile base image tags are not digest-pinned (**Planned**).
+  are pinned by `@sha256:` digest. `postgres:16-alpine`/`redis:7-alpine`,
+  Dockerfile base images and CI service containers are also pinned by tag plus
+  `@sha256:` digest (Phase 23 post-audit hardening).
 - **Secret-scanning allowlist** (`.gitleaks.toml`): keeps the full default
   ruleset; a single `condition = "AND"`, `regexTarget = "line"` allowlist
   permits only exact fake credential fixtures in
@@ -960,11 +961,17 @@ Implementation assets and the full verified record are in
   minor/patch updates (max 5 open PRs) for `uv` (`/backend`), `npm`
   (`/frontend`), `github-actions` (`/`), `docker` (`/backend`, `/frontend`)
   and `docker-compose` (`/`). No auto-merge.
+- **CodeQL and dependency review (implemented — remote verification pending):**
+  `.github/workflows/codeql.yml` analyzes `python` and `javascript-typescript`
+  with SHA-pinned CodeQL v4.39.7, `build-mode: none`, and a least-privilege
+  `security-events: write` analysis job; the Security scans job runs pinned
+  `actions/dependency-review-action` v5.0.1 on PRs (`fail-on-severity: high`).
+  Static tests and actionlint pass; remote CodeQL upload and a real PR run are
+  pending repository settings/next push.
 - **Branch protection / repository settings (Planned):** required status
-  checks on `main`, dependency-review action, CodeQL/code-scanning SARIF
-  upload, secret scanning/push protection and Dependabot alert/security-update
-  toggles require repository admin rights not available locally; documented
-  with an example API payload in `docs/ci-cd/README.md`.
+  checks on `main`, secret scanning/push protection and Dependabot
+  alert/security-update toggles require repository admin rights not available
+  locally; documented with an example API payload in `docs/ci-cd/README.md`.
 - **Continuous deployment (Planned):** no registry push, image signing,
   digest promotion or automated deploy workflow exists; deployment remains
   the manual Compose procedure in `docs/deployment/README.md`.
@@ -972,8 +979,9 @@ Implementation assets and the full verified record are in
 **Tests:** `backend/tests/unit/test_ci_config.py` (static invariants: read-only
 permissions, no `pull_request_target`, SHA-pinned Actions, `checkout`
 credential persistence disabled, required jobs/triggers, pinned scanner
-digests, fail-closed scan flags, gitleaks allowlist narrowness, Dependabot
-coverage and documented **Planned** branch protection/CD).
+digests and pinned service images, fail-closed scan flags, dependency-review
+PR gating, CodeQL least-privilege workflow, gitleaks allowlist narrowness,
+Dependabot coverage and documented **Planned** branch protection/CD).
 
 **Verified (2026-12-26, including Phase 19 re-run):** local actionlint/
 Gitleaks (20 commits, no leaks)/Semgrep (0 findings)/Bandit/pip-audit/npm
@@ -1027,9 +1035,12 @@ and remains **Planned**.
   Production Compose: PostgreSQL publishes no host ports, uses the owner role
   only for `migrate`/`db-init`, and the API/worker/beat connect as the
   least-privilege `cifi_app` role.
-- **Planned:** TLS to PostgreSQL/Redis, encrypted offsite backup automation,
-  hardening the official PostgreSQL/Redis containers (read-only rootfs/cap
-  drop), and a secret manager instead of a host `0600` env file.
+- Production PostgreSQL/Redis containers are digest-pinned and run read-only
+  with tmpfs, `cap_drop: ALL` plus minimum `cap_add`, and
+  `no-new-privileges:true` (Phase 23 post-audit; verified with a temporary-env
+  health smoke).
+- **Planned:** TLS and Redis ACLs for PostgreSQL/Redis, encrypted offsite
+  backup automation, and a secret manager instead of a host `0600` env file.
 
 ## 5. Planned controls (not implemented yet)
 
@@ -1040,8 +1051,8 @@ and remains **Planned**.
 | Abuse quotas | Per-tenant task quotas and edge/WAF DDoS protection; `RATE_LIMIT_TRUSTED_PROXY_HOPS` must match the deployed proxy chain (Compose sets `1` for bundled nginx) | Post-15 / 17+ |
 | Frontend hosting | **Implemented Phase 17:** unprivileged nginx static SPA with restrictive CSP/security headers and `/metrics` 404; external TLS terminator not provisioned here | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
-| Containers | **Implemented Phases 17/18:** app containers non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, internal databases, least-privilege runtime DB role, CI Trivy HIGH/CRITICAL scans + CycloneDX SBOM artifacts. **Planned:** image signing, digest pinning/registry publishing, PostgreSQL/Redis container hardening, TLS to datastores, secret manager, encrypted offsite backups | 17 / 18 |
-| CI/CD | **Implemented Phase 18:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, least-privilege workflow. **Planned:** branch protection/required checks, dependency-review, CodeQL/SARIF, image signing/digest pinning, automated CD | 18 |
+| Containers | **Implemented Phases 17/18 + Phase 23 post-audit:** app containers non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, internal databases, least-privilege runtime DB role, CI Trivy HIGH/CRITICAL scans + CycloneDX SBOM artifacts; PostgreSQL/Redis read-only/tmpfs/cap-drop hardening and digest pinning of Dockerfile/Compose/CI images. **Planned:** image signing/registry publishing, TLS/ACLs to datastores, secret manager, encrypted offsite backups | 17 / 18 / 23 |
+| CI/CD | **Implemented Phase 18 + Phase 23 post-audit:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, digest-pinned base/service images, least-privilege workflow, CodeQL workflow and PR dependency-review step (remote verification pending). **Planned:** branch protection/required checks, secret scanning/push protection, image signing/registry publishing, automated CD | 18 / 23 |
 
 ## 6. Verification commands
 

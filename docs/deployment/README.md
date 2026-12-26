@@ -267,10 +267,12 @@ Implemented and verified:
   or `pip` in the backend runtime (Phase 18), no `.env` files in build
   contexts, and patched Alpine/nginx packages in the frontend runtime
   (Phase 18).
-- Production Compose hardening for `api`, `worker`, `beat`, `migrate` and
-  `frontend`: read-only root filesystem, `/tmp` tmpfs (plus nginx cache tmpfs),
-  `cap_drop: ALL`, `no-new-privileges:true`, no privileged mode, no Docker
-  socket, no host bind mounts.
+- Production Compose hardening for `api`, `worker`, `beat`, `migrate`,
+  `frontend`, `postgres` and `redis`: read-only root filesystems, `/tmp` tmpfs
+  (plus PostgreSQL socket and nginx cache tmpfs where needed), `cap_drop: ALL`
+  with only minimum `cap_add` capabilities for the stateful images,
+  `no-new-privileges:true`, no privileged mode, no Docker socket, no host bind
+  mounts.
 - Internal-only PostgreSQL/Redis (no published ports); frontend port bound to
   `127.0.0.1` by default; dedicated `edge`/`backend` bridge networks.
 - Least-privilege runtime DB role; migration owner role isolated to one-shot
@@ -290,15 +292,18 @@ Implemented and verified:
   been exercised against this stack.
 - CI image scanning is implemented in Phase 18: `.github/workflows/ci.yml`
   builds both images, generates CycloneDX SBOM artifacts (14-day retention)
-  and fails on fixable HIGH/CRITICAL Trivy findings. Registry publishing,
-  image signing/attestation and digest pinning of base images remain
-  **Planned**; base images and CI service images are version tags, not
-  digests. Scan a built image locally with:
+  and fails on fixable HIGH/CRITICAL Trivy findings. Registry publishing and
+  image signing/attestation remain **Planned**; all Dockerfile base images,
+  Compose service images and CI service containers are pinned by tag plus
+  `@sha256:` digest (Phase 23 post-audit hardening). Scan a built image locally
+  with:
   `docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress cifi-backend:ci-test`.
-- PostgreSQL and Redis still run the official images with their default users
-  and without read-only root filesystems or `cap_drop: ALL`; hardening them
-  requires image-specific capability/volume work and is **Planned**. They do
-  have `no-new-privileges:true`, no published ports and internal networks only.
+- PostgreSQL and Redis run the official images on internal networks with no
+  published ports, digest-pinned images, read-only root filesystems, tmpfs
+  mounts, `cap_drop: ALL` plus minimum `cap_add`, and `no-new-privileges:true`
+  (Phase 23 post-audit hardening). They still use the image default users and
+  password authentication without TLS/ACLs; datastore TLS/ACLs remain
+  **Planned**.
 - Secret delivery is a host `0600` env file; Docker secrets / orchestrator
   secret manager integration is **Planned**. TLS between API/worker and
   PostgreSQL is **Planned** (Compose network is private, but traffic is not
@@ -393,5 +398,6 @@ unauthenticated session probe). See `DEVELOPMENT_PROGRESS.md` Phase 19 for the
 complete local, security, container and remote CI matrix.
 
 The earlier Trivy/Docker Scout scan gap from Phase 17 is closed for local
-images and CI (Trivy only; Docker Scout is not used); public deployment,
-registry signing/digest pinning and live GitHub flows remain **Planned**.
+images and CI (Trivy only; Docker Scout is not used); base/service image digest
+pinning is implemented (Phase 23 post-audit). Public deployment, registry
+signing and live GitHub flows remain **Planned**.

@@ -12,6 +12,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = ".github/workflows/ci.yml"
+CODEQL_WORKFLOW_PATH = ".github/workflows/codeql.yml"
 DEPENDABOT_PATH = ".github/dependabot.yml"
 GITLEAKS_CONFIG_PATH = ".gitleaks.toml"
 CI_DOCS_PATH = "docs/ci-cd/README.md"
@@ -25,6 +26,7 @@ REQUIRED_CHECKS = (
 )
 PINNED_ACTIONS = {
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
     "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951",
@@ -67,8 +69,8 @@ def test_workflow_runs_all_required_checks_with_expected_triggers() -> None:
         "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
     ):
         assert trigger in workflow, trigger
-    assert workflow.count("image: postgres:16-alpine") == 2
-    assert workflow.count("image: redis:7-alpine") == 2
+    assert workflow.count("image: postgres:16-alpine@sha256:") == 2
+    assert workflow.count("image: redis:7-alpine@sha256:") == 2
 
 
 def test_backend_and_frontend_gates_match_documented_commands() -> None:
@@ -103,6 +105,7 @@ def test_backend_and_frontend_gates_match_documented_commands() -> None:
 def test_security_and_container_jobs_use_pinned_scanners_and_fail_closed() -> None:
     workflow = _read(WORKFLOW_PATH)
     for digest in (
+        "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
         "zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f",
         "semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40",
         "aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36",
@@ -127,6 +130,33 @@ def test_security_and_container_jobs_use_pinned_scanners_and_fail_closed() -> No
     assert workflow.count("push: false") == 2
     assert "push: true" not in workflow
     assert "docker push" not in workflow
+
+
+def test_dependency_review_runs_only_for_prs_and_codeql_is_least_privilege_pinned() -> None:
+    workflow = _read(WORKFLOW_PATH)
+    assert "if: github.event_name == 'pull_request'" in workflow
+    assert "fail-on-severity: high" in workflow
+    assert "show-patched-versions: true" in workflow
+    assert "pull_request_target" not in workflow
+
+    codeql = _read(CODEQL_WORKFLOW_PATH)
+    assert "permissions:\n  contents: read\n" in codeql
+    assert "security-events: write" in codeql
+    assert "pull_request_target" not in codeql
+    assert "${{ secrets." not in codeql
+    assert "write-all" not in codeql
+    assert "languages: ${{ matrix.language }}" in codeql
+    assert "build-mode: none" in codeql
+    uses = re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", codeql, flags=re.MULTILINE)
+    assert uses
+    for ref in uses:
+        assert re.fullmatch(r"[a-z0-9_.-]+(?:/[a-z0-9_.-]+)+@[0-9a-f]{40}", ref), ref
+    assert set(uses) == {
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+    }
+    assert codeql.count("persist-credentials: false") == 1
 
 
 def test_gitleaks_keeps_default_rules_and_narrowly_allowlists_test_fixtures() -> None:

@@ -1,7 +1,8 @@
 # CI/CD and repository automation (Phase 18)
 
 This repository uses GitHub Actions for continuous integration, Trivy for
-container/SBOM checks, and Dependabot for dependency update pull requests.
+container/SBOM checks, CodeQL and dependency review for code/dependency
+scanning, and Dependabot for dependency update pull requests.
 Deployment remains the manual, production-style Compose procedure in
 [docs/deployment/README.md](../deployment/README.md) until a deployment target
 and credentials are provisioned; automated deployment (CD) and registry
@@ -27,9 +28,16 @@ by CI.
 | `Workflow lint` | `workflow-lint` | `actionlint` 1.7.12 parses/lints the GitHub Actions workflow (pinned Docker image by digest). |
 | `Backend checks` | `backend` | With PostgreSQL 16 (`cifi_test`) and Redis 7 services: `uv sync --frozen --extra s3`; `ruff format --check` and `ruff check`; `mypy app`; `alembic upgrade head` and `alembic check`; OpenAPI export diff against `docs/api/openapi.json`; full `pytest` suite (including real PostgreSQL integration tests). |
 | `Frontend checks` | `frontend` | Node 24 + `npm ci`; `npm run typecheck`, `npm run lint`, Vitest (`npm test`), production build (`npm run build`), and `npm audit --audit-level=high`. |
-| `Security scans` | `security` | Gitleaks 8.30.1 over full git history with `.gitleaks.toml`; Semgrep (`p/python`, `p/secrets`, `p/typescript`) on `backend/app`, `backend/scripts`, `frontend/src`; Bandit 1.9.4 on `backend/app`; `pip-audit` 2.10.1 on the locked backend environment. |
+| `Security scans` | `security` | Gitleaks 8.30.1 over full git history with `.gitleaks.toml`; Semgrep (`p/python`, `p/secrets`, `p/typescript`) on `backend/app`, `backend/scripts`, `frontend/src`; Bandit 1.9.4 on `backend/app`; `pip-audit` 2.10.1 on the locked backend environment; PR-only dependency review failing on high/critical vulnerabilities (pinned `actions/dependency-review-action` v5.0.1). |
 | `Container build and scan` | `containers` | BuildKit builds both production images (GHA cache, `load: true`, `push: false`), generates CycloneDX SBOMs with Trivy 0.77.0, and fails on fixable HIGH/CRITICAL image vulnerabilities (`--ignore-unfixed --exit-code 1`). SBOMs are uploaded as the `container-sboms` artifact for 14 days. |
 | `Playwright E2E` | `e2e` | With PostgreSQL/Redis services, installs locked backend/frontend dependencies and Chromium, then runs `npm run test:e2e` against the isolated seeded `cifi_e2e` stack with a real Celery worker. Diagnostics are uploaded on failure. |
+
+[`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml) runs
+CodeQL analysis for `python` and `javascript-typescript` on pushes/PRs to
+`main`, a weekly schedule (`27 4 * * 2`) and `workflow_dispatch`. It uses
+`build-mode: none`, pins `github/codeql-action` by commit SHA, and limits the
+`security-events: write` permission to the analysis job while the workflow
+default remains `contents: read`.
 
 Test-only credentials (`cifi_ci_test` for the ephemeral loopback PostgreSQL
 service) are not production secrets; backend `SECRET_KEY` is generated per run
@@ -42,9 +50,12 @@ LLM credentials are used.
 - All third-party GitHub Actions references are pinned to full commit SHAs
   with version comments; Dependabot updates them.
 - Scanner containers (Gitleaks, Semgrep, Trivy, actionlint) are pinned by
-  digest. CI service images (`postgres:16-alpine`, `redis:7-alpine`) and
-  Dockerfile base image tags are version tags, not digest-pinned (digest
-  pinning/automation remains **Planned**).
+  digest. CI service images (`postgres:16-alpine`, `redis:7-alpine`) and all
+  Dockerfile base images (`python:3.13-slim-bookworm`, `ghcr.io/astral-sh/uv`,
+  `node:24-alpine`, `nginxinc/nginx-unprivileged:1.30.6-alpine`) are also
+  pinned by tag plus `@sha256:` digest; Dependabot updates them through normal
+  PRs and CI verifies builds/scans. Registry publishing/signing remains
+  **Planned**.
 - `actions/checkout` uses `persist-credentials: false` in every job; there is
   no `pull_request_target` trigger and no untrusted PR code receives a write
   token.
@@ -95,9 +106,11 @@ updates open individually. No auto-merge is configured, so every update goes
 through the same CI checks.
 
 **Planned / requires repository settings:** Dependabot alerts and Dependabot
-security updates must be enabled in GitHub repository settings; secret scanning
-/ push protection and CodeQL/code-scanning SARIF uploads are not configured by
-this workflow. Dependency-review action on PRs is also **Planned**.
+security updates, secret scanning and push protection must be enabled in
+GitHub repository settings. CodeQL SARIF uploads (`.github/workflows/codeql.yml`)
+and the PR dependency-review action (Security scans job) are configured in
+workflow code but their remote execution/repository feature settings still
+need verification after the next push/PR.
 
 ## Branch protection and required checks
 
@@ -165,10 +178,10 @@ Run from the repository root unless noted. These are the same commands encoded
 in the workflow:
 
 ```bash
-# Workflow syntax/semantics
+# Workflow syntax/semantics (lints all workflow files)
 docker run --rm -v "$PWD:/repo" -w /repo \
   rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
-  .github/workflows/ci.yml
+  .github/workflows
 
 # Secret scan (full history; requires fetch-depth 0 in CI)
 docker run --rm -v "$PWD:/repo" -w /repo \
@@ -267,3 +280,18 @@ plus a grouped backend minor/patch PR); none were auto-merged. Unauthenticated
 tooling cannot read branch protection (`401 Requires authentication`), so
 branch protection/required-check enforcement remains **Planned**, as documented
 above.
+
+### Post-audit hardening update (Phase 23, 2026-12-26)
+
+- Pinned application/service base images and CI service containers to
+  `@sha256:` digests; local backend/frontend image builds succeeded from the
+  pinned digests.
+- Added `.github/workflows/codeql.yml` (Python + JavaScript/TypeScript,
+  SHA-pinned CodeQL v4.39.7, least-privilege `security-events: write` job) and
+  a PR-only dependency-review step (`fail-on-severity: high`, pinned v5.0.1).
+  Static workflow/config tests pass and actionlint passes for all workflows;
+  remote CodeQL/PR execution remains to be observed.
+- Hardened production `postgres`/`redis` containers in
+  `docker-compose.prod.yml` with read-only root filesystems, tmpfs mounts,
+  `cap_drop: ALL` plus minimum `cap_add`, and `no-new-privileges`; a
+  temporary-env health smoke passed and was removed with `down -v`.

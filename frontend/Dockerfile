@@ -4,7 +4,7 @@
 # with unprivileged nginx (uid 101, port 8080) which also reverse-proxies
 # /api and /health to the API service for a same-origin deployment.
 
-FROM node:24-alpine AS builder
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
 
 WORKDIR /app
 
@@ -20,10 +20,10 @@ ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
 
 RUN npm run build
 
-FROM nginxinc/nginx-unprivileged:1.30.6-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03 AS runtime
 
-# The base image pins nginx and optional dynamic modules to an exact release.
-# Remove modules this deployment does not load, unpin nginx in the APK world
+# The base image pins nginx and optional dynamic modules to an exact release
+# digest. Remove modules this deployment does not load, unpin nginx in the APK world
 # file, and apply the latest Alpine security updates at build time (CI scans
 # the resulting image and fails on fixable HIGH/CRITICAL findings). The
 # nginx-unprivileged config (pid/temp paths under /tmp) is preserved.

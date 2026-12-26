@@ -359,3 +359,26 @@ alerting, registry signing/digest pinning/CD, audit retention/quotas,
 CodeQL/dependency-review), and pending owner decisions (license, Dependabot
 PRs, public/paid deployment approval). Milestone 23.1 ends here pending
 explicit approval to commit/push these documents and proceed to later groups.
+
+## 11. Post-audit credential-independent hardening addendum
+
+After the Milestone 23.1 audit was committed and pushed, the repository owner
+approved continuing (`continue`) without supplying live GitHub/S3/public-host
+credentials. The following credential-independent hardening was completed and
+verified locally; live external validation (Group B) remains blocked pending
+owner-provisioned credentials and a staging HTTPS origin. No live external
+claims are made.
+
+| Change | Files | Verification |
+|---|---|---|
+| Pin all application/service base images to immutable digests | `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`, `docker-compose.prod.yml`, `.github/workflows/ci.yml` | Static tests pass; both production images built locally from the pinned digests; actionlint passes |
+| Add PR-only dependency review and CodeQL analysis workflow | `.github/workflows/ci.yml`, `.github/workflows/codeql.yml` | Pinned Actions, least-privilege permissions and PR-only gating guarded by updated `test_ci_config.py`; actionlint passes; remote CodeQL/PR execution pending |
+| Harden stateful PostgreSQL and Redis containers | `docker-compose.prod.yml` | `read_only`, tmpfs, `cap_drop: ALL` + minimum `cap_add`, `no-new-privileges`; temporary-env Compose health smoke confirmed PostgreSQL accepting connections and Redis `PONG`, then torn down with `down -v`; static tests updated |
+
+Local verification for this addendum: backend `ruff format --check` (145 files), `ruff check`, `mypy app` (94 files), and `pytest -o addopts="" -q` (**564 passed**, 1 known Starlette/httpx deprecation warning in 33.63s) all pass; actionlint passes for all workflow files; `git diff --check` is clean. These changes are local and not yet pushed or verified in remote CI.
+
+Required follow-ups remain unchanged in `PRODUCTION_READINESS_MATRIX.md`
+(live GitHub OAuth/App/webhooks/logs, real S3, public TLS/ingress/WAF, secret
+manager, datastore TLS/ACLs, encrypted offsite backups, centralized
+observability/alerting, audit retention/quotas, registry signing/CD, branch
+protection/security settings, owner decisions and live staging E2E).

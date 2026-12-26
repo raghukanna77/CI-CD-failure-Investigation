@@ -53,11 +53,34 @@ def test_frontend_nginx_blocks_metrics_and_sets_restrictive_headers() -> None:
 def test_frontend_image_uses_unprivileged_nginx_and_locked_install() -> None:
     dockerfile = _read("frontend/Dockerfile")
     assert "RUN npm ci --no-audit --no-fund" in dockerfile
-    assert "FROM nginxinc/nginx-unprivileged:1.30.6-alpine AS runtime" in dockerfile
+    assert (
+        "FROM nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:"
+        "f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03 AS runtime" in dockerfile
+    )
     assert "apk del --no-cache" in dockerfile
     assert "apk upgrade --no-cache" in dockerfile
     assert "EXPOSE 8080" in dockerfile
     assert "USER 101" in dockerfile
+
+
+def test_all_application_and_service_base_images_are_digest_pinned() -> None:
+    backend = _read("backend/Dockerfile")
+    frontend = _read("frontend/Dockerfile")
+    prod_compose = _read("docker-compose.prod.yml")
+    local_compose = _read("docker-compose.yml")
+    ci_workflow = _read(".github/workflows/ci.yml")
+
+    for image in (
+        "ghcr.io/astral-sh/uv:0.13.9",
+        "python:3.13-slim-bookworm",
+    ):
+        assert f"{image}@sha256:" in backend
+    for image in ("node:24-alpine", "nginxinc/nginx-unprivileged:1.30.6-alpine"):
+        assert f"{image}@sha256:" in frontend
+    for image in ("postgres:16-alpine", "redis:7-alpine"):
+        assert f"{image}@sha256:" in prod_compose
+        assert f"{image}@sha256:" in local_compose
+        assert f"{image}@sha256:" in ci_workflow
 
 
 def test_prod_compose_hardens_app_containers_and_keeps_datastores_internal() -> None:
@@ -82,9 +105,14 @@ def test_prod_compose_hardens_app_containers_and_keeps_datastores_internal() -> 
     postgres_section = services.split("\n  redis:\n", 1)[0]
     assert "ports:" not in postgres_section
     assert "no-new-privileges:true" in postgres_section
+    assert "read_only: true" in postgres_section
+    assert "cap_drop:\n      - ALL" in postgres_section
+    assert "- /var/run/postgresql" in postgres_section
     redis_section = compose.split("\n  redis:\n", 1)[1].split("\n  migrate:\n", 1)[0]
     assert "ports:" not in redis_section
     assert "no-new-privileges:true" in redis_section
+    assert "read_only: true" in redis_section
+    assert "cap_drop:\n      - ALL" in redis_section
     assert "postgres:16-alpine" in compose
     assert "redis:7-alpine" in compose
 
