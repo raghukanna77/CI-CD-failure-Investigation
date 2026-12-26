@@ -5,7 +5,7 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-18 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-19 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
@@ -20,10 +20,12 @@ diagnosis instead of a single guessed root cause.
 > production bearer-token protection), production-style Docker Compose
 > deployment (non-root read-only app containers, unprivileged nginx SPA with
 > restrictive CSP, internal-only PostgreSQL/Redis, one-shot migrations and a
-> least-privilege runtime DB role), and CI/CD (SHA-pinned GitHub Actions for
+> least-privilege runtime DB role), CI/CD (SHA-pinned GitHub Actions for
 > backend/frontend/E2E/security/container-SBOM checks, Dependabot, and
-> scan-clean production images) are implemented and tested. Final integration
-> validation (Phase 19) and docs polish (Phase 20) remain. See
+> scan-clean production images), and final integration validation (clean
+> local + remote CI runs, production-stack role/backup/browser smoke checks)
+> are implemented and verified. Documentation polish (Phase 20) and final
+> repository sync (Phase 21) remain. See
 > [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack

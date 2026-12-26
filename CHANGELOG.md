@@ -451,3 +451,33 @@ versioning follows [Semantic Versioning](https://semver.org/).
   documented **Planned** controls; Dockerfile invariants updated in
   `backend/tests/unit/test_deployment_config.py`.
 - No database migration required.
+
+### Phase 19 - Final integration & validation
+
+- Re-ran the complete verification suite on commit `5436c56`: backend Ruff
+  format/lint, mypy (94 files), lock check, Alembic upgrade/check, OpenAPI
+  drift (30 paths), pip-audit, Bandit, full pytest (559 passed); frontend
+  typecheck, ESLint, Vitest (12 tests), production build, npm audit (0
+  vulnerabilities) and Playwright E2E (4 passed).
+- Security/container checks: Gitleaks full history (20 commits, no leaks),
+  Semgrep (0 findings, 126 targets / 261 rules), actionlint, Trivy
+  HIGH/CRITICAL scans clean for both app images, CycloneDX SBOMs generated
+  (backend 153 components, frontend 32); observed remote GitHub Actions run
+  `51959969503` on `5436c56` completed with all six jobs successful.
+- Production-style Compose validation (temporary fake env, torn down with
+  `down -v`): migrations head `8b6f4c2a91d3`, one-shot `migrate`/`db-init`
+  exit 0, readiness/SPA/API proxy/CSP checks, `oauth_not_configured` 503
+  behavior without credentials, `/metrics` 404 via nginx and bearer-protected
+  direct scrape with `Cache-Control: no-store`, runtime-role privilege probes
+  (append-only audit/alembic, no schema CREATE), `pg_dump`/restore drill
+  (21 tables), no fake secrets in container logs, image hardening inspection,
+  and Chromium smoke of the built SPA login route.
+- Documentation fixes: repaired an unclosed code fence and stale Trivy
+  verification notes in `docs/security/SECURITY_ARCHITECTURE.md`; corrected the
+  RUNBOOK CI note and T18 digest-pinning wording in the threat model; updated
+  README status and added the consolidated Phase 19 verification report.
+  Threat model v1.15 and security architecture v1.14 updated for Phase 19.
+- Remaining external/planned gaps unchanged: live GitHub OAuth/App/webhook/S3,
+  public host/TLS/WAF, branch protection, registry upload/signing/digest
+  pinning/CD, stateful container hardening, secret manager, offsite backups
+  and centralized observability.

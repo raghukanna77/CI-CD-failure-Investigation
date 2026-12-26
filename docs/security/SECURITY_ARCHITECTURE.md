@@ -1,8 +1,8 @@
 # Security architecture
 
-- **Version:** 1.13
+- **Version:** 1.14
 - **Date:** 2026-12-26
-- **Scope:** controls implemented through Phase 18 (backend workflow/log
+- **Scope:** controls implemented through Phase 19 (backend workflow/log
   retrieval, redaction, storage, deterministic parsing, classification,
   historical comparison, evidence/hypotheses, Celery/Redis orchestration,
   React frontend, CSRF protection, Playwright browser E2E on an isolated
@@ -10,8 +10,10 @@
   events/read API, structured logs/metrics with task correlation, the
   production-style Docker Compose deployment: non-root/read-only app
   containers, unprivileged static frontend with CSP, least-privilege
-  PostgreSQL runtime role, and GitHub Actions CI with pinned Actions/scanners,
-  Gitleaks/Semgrep/Bandit/pip-audit/npm audit/Trivy+SBOM gates and Dependabot).
+  PostgreSQL runtime role, GitHub Actions CI with pinned Actions/scanners,
+  Gitleaks/Semgrep/Bandit/pip-audit/npm audit/Trivy+SBOM gates and Dependabot,
+  and Phase 19 final validation of local/remote CI, container hardening,
+  production Compose role/backup checks and a browser login/CSP smoke).
   Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
@@ -895,18 +897,26 @@ Implementation assets and the full verified record are in
   manager; encrypted offsite backup automation; multi-host
   deployment/autoscaling; centralized log shipping, worker metrics endpoint,
   tracing/alerting and Prometheus/Grafana stack; real S3 bucket testing;
-  Playwright E2E against the production-style stack; live GitHub webhook ->
+  full authenticated Playwright E2E against the production-style stack (only an
+  unauthenticated login/CSP browser smoke was run); live GitHub webhook ->
   worker -> report on this stack.
 
-**Verified (2026-12-26):** Compose config/build/up; all six long-running
-services healthy/up; migrations head `8b6f4c2a91d3`; runtime privilege probes;
+**Verified (2026-12-26, re-run in Phase 19):** Compose config/build/up; all
+long-running services healthy/up; migrations head `8b6f4c2a91d3`; runtime
+privilege probes (append-only audit/alembic grants, no schema CREATE);
 container `docker inspect` for users/read-only/cap_drop/no-new-privileges/no
-socket/no bind mounts; frontend CSP headers and `/metrics` 404; API proxy;
-metrics bearer-token enforcement and no-store; `log_data` writable by uid
-`10001`; `pg_dump`/restore drill (21 tables); Playwright smoke of the built SPA
-(no page/CSP errors). **Not verified:** Trivy/Docker Scout scan (tool unavailable
-/ needs Docker ID login), public TLS termination, external ingress, live
-GitHub flows.
+socket/no bind mounts; frontend CSP/security headers; `/health`, `/health/ready`,
+SPA/API proxy; `/api/v1/auth/me` 401 envelope; OAuth login 503
+`oauth_not_configured` without credentials; frontend `/metrics` 404 and direct
+bearer-protected metrics with `Cache-Control: no-store`; `/docs` and
+`/openapi.json` direct on the API 404 (nginx `/docs` serves the SPA fallback
+index, not API docs); no fake secrets in container logs; `pg_dump`/restore drill
+(21 tables); Trivy HIGH/CRITICAL image scans clean and CycloneDX SBOMs generated
+(backend 153, frontend 32 components; also run in CI); Chromium smoke of the
+built SPA login route (`/` -> `/login`, CSP present, no session cookie/storage,
+no page errors; one expected console 401 from unauthenticated `/api/v1/auth/me`).
+**Not verified:** Docker Scout (unused), public TLS termination, external
+ingress/WAF, live GitHub OAuth/App/webhook flows and a real S3 bucket.
 
 **Tests:** `backend/tests/unit/test_deployment_config.py` (static invariants
 for Dockerfiles, nginx, Compose hardening/ports/runtime role, SQL grants,
@@ -965,13 +975,15 @@ credential persistence disabled, required jobs/triggers, pinned scanner
 digests, fail-closed scan flags, gitleaks allowlist narrowness, Dependabot
 coverage and documented **Planned** branch protection/CD).
 
-**Verified (2026-12-26):** local actionlint/Gitleaks/Semgrep/Bandit/pip-audit/
-npm audit/Trivy/SBOM and Compose smoke; remote GitHub Actions run
-`51952749110` on `d35d5e9` completed with all six jobs successful after the
-first run (`51952583196`) caught a duplicated fake fixture literal in
-`test_ci_config.py` (removed and narrowly allowlisted historically in the
-follow-up). Dependabot opened 13 update PRs (none auto-merged); branch
-protection was not readable without authentication and remains **Planned**.
+**Verified (2026-12-26, including Phase 19 re-run):** local actionlint/
+Gitleaks (20 commits, no leaks)/Semgrep (0 findings)/Bandit/pip-audit/npm
+audit/Trivy/SBOM and Compose smoke; remote GitHub Actions run `51959969503` on
+`5436c56` completed with all six jobs successful, as did earlier follow-up run
+`51952749110` on `d35d5e9` after the first run (`51952583196`) caught a
+duplicated fake fixture literal in `test_ci_config.py` (removed and narrowly
+allowlisted historically in the follow-up). Dependabot opened 13 update PRs
+(none auto-merged); branch protection was not readable without authentication
+and remains **Planned**.
 
 ## 3. Transport and HTTP hardening (implemented)
 
@@ -1086,6 +1098,7 @@ docker run --rm -v "$PWD:/repo" -w /repo \
 
 Phase 17 runtime checks:
 
+```bash
 # From the repo root (requires Docker; use a disposable production-like env file)
 docker compose --env-file .env.production -f docker-compose.prod.yml config
 docker compose --env-file .env.production -f docker-compose.prod.yml build
@@ -1095,8 +1108,9 @@ curl -fsS http://127.0.0.1:8080/health/ready
 ```
 
 Accurate runtime results and remaining gaps are recorded in
-`docs/deployment/README.md` (Trivy/Docker Scout scanning not run; external TLS
-proxy not provisioned; Docker config inspect verified container hardening).
+`docs/deployment/README.md` (Trivy/SBOM verified locally and in CI during
+Phases 18/19, Docker Scout not used; external TLS proxy not provisioned;
+Docker config inspect verified container hardening).
 
 Rate limiting uses Redis automatically when `REDIS_URL` is set in the
 backend environment (production always sets it). Without it the bounded

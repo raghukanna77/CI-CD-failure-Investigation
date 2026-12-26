@@ -1,9 +1,10 @@
 # Threat model
 
-- **Version:** 1.14
+- **Version:** 1.15
 - **Date:** 2026-12-26
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 18
-  (including the production-style Compose deployment and GitHub Actions CI).
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 19
+  (including the production-style Compose deployment, GitHub Actions CI and
+  final integration validation).
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,7 +12,7 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 18)
+### Implemented today (through Phase 19)
 
 ```
 Developer ──HTTPS──> TLS proxy/ingress (**not provisioned here**) ──HTTP loopback:8080──> nginx-unprivileged static SPA (+ /api, /health proxy; /metrics -> 404)
@@ -709,8 +710,10 @@ Planned / Accepted.
   base/service images are not digest-pinned; no image signing/attestation or
   registry publishing. Remote CI was observed: the first push run caught a
   duplicated fake fixture literal in the new CI-config test (Gitleaks job
-  failed; fixed in follow-up `d35d5e9`), and the follow-up run completed with
-  all six jobs successful (see `docs/ci-cd/README.md`).
+  failed; fixed in follow-up `d35d5e9`), the follow-up run completed with all
+  six jobs successful, and the Phase 19 validation push (`5436c56`, run
+  `51959969503`) also completed with all six jobs successful (see
+  `docs/ci-cd/README.md`).
 
 ### T18 — Over-privileged containers (Elevation of privilege) — Medium
 
@@ -721,7 +724,8 @@ Planned / Accepted.
 - **Mitigation:** multi-stage build; non-root user; `read_only` root filesystem
   with explicit tmpfs; `cap_drop: ALL`; no `privileged`; no Docker socket;
   internal network; least-privilege runtime DB role; restrictive frontend CSP;
-  Trivy scan in CI; digest-pinned base images.
+  Trivy scan in CI; digest-pinned scanner images (application/service image
+  digest pinning **Planned**).
 - **Verification test:** `docker inspect` assertions and Playwright/DB probes
   recorded in `docs/deployment/README.md`; static invariants in
   `backend/tests/unit/test_deployment_config.py`; Trivy HIGH/CRITICAL image
@@ -743,7 +747,9 @@ Planned / Accepted.
   its vendored packages from the backend runtime, moved the frontend to
   `nginxinc/nginx-unprivileged:1.30.6-alpine` with unused modules removed and
   build-time Alpine upgrades (nginx 1.30.9), and added CI Trivy scanning
-  (0 fixable HIGH/CRITICAL findings locally) and CycloneDX SBOM artifacts.
+  (0 fixable HIGH/CRITICAL findings locally) and CycloneDX SBOM artifacts;
+  Phase 19 re-ran the production-stack smoke (hardening inspect, role probes,
+  backup/restore, CSP, `/metrics` denial and Chromium login-page smoke).
   **Gaps:** image signing/attestation, digest pinning of base/service images
   and registry publishing are **Planned**; PostgreSQL/Redis still run official
   images without read-only rootfs/`cap_drop`; no TLS to PostgreSQL/Redis; no

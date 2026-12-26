@@ -15,7 +15,8 @@ manager on the host; files should be mode `600`.
 ## 1. Deploy / update
 
 ```bash
-# Review pending changes and run tests/CI first (Phase 18 CI will enforce this).
+# Review pending changes and run tests/CI first (CI runs on every push/PR;
+# branch protection/required-check enforcement is still Planned).
 git pull --ff-only
 
 # Take a database backup before schema changes (section 3).

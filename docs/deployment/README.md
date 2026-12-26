@@ -315,7 +315,9 @@ Implemented and verified:
   Compose with a shared `log_data` volume.
 - Playwright E2E is wired into CI in Phase 18 (`Playwright E2E` job against an
   isolated seeded `cifi_e2e` PostgreSQL/Redis stack with a real Celery worker),
-  but still does not run against the production-style Compose stack.
+  but the full authenticated suite still does not run against the
+  production-style Compose stack (only the unauthenticated login/CSP browser
+  smoke in Phase 17/19).
 
 ## Verification record (2026-12-26)
 
@@ -372,6 +374,24 @@ production Compose smoke with updated images (fake temp env, down -v after):
   /metrics through frontend -> 404; frontend uid 101, nginx 1.30.9
 ```
 
+### Phase 19 final integration validation (2026-12-26)
+
+Re-ran the full stack smoke with the hardened images and a temporary fake env
+(torn down with `down -v`): config/build/up OK; `migrate`/`db-init` exit 0
+(head `8b6f4c2a91d3`, 21 tables); `/health/ready` 200; `/` and `/health` 200
+with CSP/security headers; `/api/v1/auth/me` 401 envelope; OAuth login 503
+`oauth_not_configured` without credentials; `/metrics` 404 via nginx and
+direct bearer-protected scrape 200 with `Cache-Control: no-store`; `/docs` and
+`/openapi.json` 404 direct on the API (`/docs` via nginx returns the SPA
+fallback index, not API docs); runtime-role privilege probes pass (audit
+UPDATE/DELETE/TRUNCATE and schema CREATE denied; audit/alembic grants as
+documented); backup/restore drill restores 21 tables and alembic head; no fake
+secret values appear in container logs; container hardening inspection passes;
+Chromium smoke of the built SPA redirects `/` to `/login` with CSP, no session
+cookie/storage and no page errors (one expected 401 console entry from the
+unauthenticated session probe). See `DEVELOPMENT_PROGRESS.md` Phase 19 for the
+complete local, security, container and remote CI matrix.
+
 The earlier Trivy/Docker Scout scan gap from Phase 17 is closed for local
-images and CI; public deployment, registry signing/digest pinning and live
-GitHub flows remain **Planned**.
+images and CI (Trivy only; Docker Scout is not used); public deployment,
+registry signing/digest pinning and live GitHub flows remain **Planned**.

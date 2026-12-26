@@ -25,8 +25,8 @@ Last updated: 2026-12-26
 | 16 | Observability & reliability | **Complete** |
 | 17 | Dockerization & deployment | **Complete** |
 | 18 | CI/CD | **Complete** |
-| 19 | Final integration & validation | Next |
-| 20 | Documentation & repository quality | In progress |
+| 19 | Final integration & validation | **Complete** |
+| 20 | Documentation & repository quality | Next |
 | 21 | Git & GitHub management | In progress |
 
 ## Phase 0 - audit results
@@ -1750,12 +1750,132 @@ GitHub Actions (observed via public API 2026-12-26):
   encrypted offsite backups, centralized logs/tracing/alerting and multi-host
   scaling remain **Planned** (Phase 17 backlog).
 
+## Phase 19 - Final integration & validation (complete)
+
+### Why / what / how
+
+- **Why:** before documentation polish and repository sync, freeze the code at
+  the last implementation commit (`5436c56`), re-run every gate from a clean
+  working tree, observe the remote CI run, and exercise the production-style
+  Compose stack end to end instead of relying on earlier phase logs.
+- **What:** no product-code changes were needed. Validation covered backend
+  static/unit/integration tests, frontend unit/build tests, isolated-stack
+  Playwright E2E, security and container scans, GitHub Actions, and the
+  production-style Compose stack including database role separation,
+  backup/restore and a real-browser smoke of the built SPA. Documentation
+  defects found during review were fixed in this phase.
+- **How:** all checks below were run on 2026-12-26 against the working tree at
+  `5436c56`; the production stack used a temporary fake `.env.production`
+  (`0600`) passed via `--env-file`/`APP_ENV_FILE` and was torn down with
+  `down -v` (no secrets, containers or volumes left behind). The commit that
+  records this report is docs-only.
+
+### Verification (actually run, 2026-12-26)
+
+```text
+backend (with .env sourced and TEST_DATABASE_URL -> cifi_test):
+  uv run ruff format --check app tests scripts   144 files already formatted
+  uv run ruff check app tests scripts            All checks passed!
+  uv run mypy app                                Success: no issues found in 94 source files
+  uv lock --check                                69 packages resolved, lock consistent
+  uv run alembic upgrade head + alembic check    No new upgrade operations detected.
+  scripts/export_openapi.py + diff               30 paths; no drift
+  uv run --with pip-audit==2.10.1 pip-audit      No known vulnerabilities found
+  uvx --from bandit==1.9.4 bandit -q -r app      clean (exit 0)
+  uv run pytest -o addopts="" -q                 559 passed, 1 warning in 37.92s
+                                                 (known Starlette httpx deprecation warning)
+
+frontend:
+  npm run typecheck                              clean (app + E2E tsconfig)
+  npm run lint                                   clean
+  npm test                                       3 files, 12 tests passed
+  npm run build                                  45 modules; JS 307.36 kB, CSS 14.85 kB
+  npm audit --audit-level=high                   found 0 vulnerabilities
+  npm run test:e2e                               4 passed (7.4s)
+
+security / containers:
+  Gitleaks 8.30.1 full-history detect            20 commits scanned, no leaks found
+  Semgrep 1.189.0 p/python,p/secrets,p/typescript 0 findings (126 targets / 261 rules)
+  actionlint 1.7.12 image on ci.yml              exit 0
+  Trivy 0.77.0 HIGH/CRITICAL image scan          cifi-backend:ci-test clean (0);
+                                                 cifi-frontend:ci-test clean (0)
+  Trivy CycloneDX SBOM                           backend spec 1.7 / 153 components;
+                                                 frontend spec 1.7 / 32 components
+  production image inspection                    api/worker/beat uid 10001:10001, frontend
+                                                 uid 101, read_only + cap_drop ALL +
+                                                 no-new-privileges, no docker.sock, no
+                                                 bind mounts; postgres/redis publish no
+                                                 host ports; pip absent from backend
+
+production Compose stack (config/build/up/down -v, fake temp env):
+  migrate + db-init                              exit 0; head 8b6f4c2a91d3; 21 tables
+  /health/ready through nginx                    200 {"status":"ok","checks":{"database":"ok"}}
+  / and /health                                  200 with CSP + security headers
+  /api/v1/auth/me through nginx                  401 {"error":{"code":"unauthenticated",...}}
+  /api/v1/auth/github/login (no OAuth creds)     503 oauth_not_configured
+  /metrics through nginx                         404
+  /metrics direct (no token)                     401 Bearer; with token 200 text/plain,
+                                                 Cache-Control: no-store, token not in body
+  /docs, /openapi.json direct on api             404 (disabled in production)
+  /docs through nginx                            200 SPA index.html fallback (not API docs)
+  runtime role probes                            audit SELECT/INSERT t, UPDATE/DELETE/
+                                                 TRUNCATE f; alembic SELECT t, writes f;
+                                                 schema CREATE f; domain DML t/t/t/t;
+                                                 UPDATE audit_logs and CREATE TABLE as
+                                                 cifi_app -> permission denied
+  pg_dump + restore drill                        21 tables, alembic 8b6f4c2a91d3
+  container logs                                 none of the fake secret values appeared
+  Chromium smoke of built SPA via nginx          / -> /login; login heading + link
+                                                 ("/api/v1/auth/github/login"); CSP present;
+                                                 no session cookie/storage; no page errors;
+                                                 one expected console 401 from unauthenticated
+                                                 /api/v1/auth/me
+
+GitHub Actions (observed via public API 2026-12-26):
+  run 51959969503 (push 5436c56)                 completed success
+    Workflow lint, Backend checks, Frontend checks, Security scans,
+    Container build and scan, Playwright E2E     all success
+  https://github.com/raghukanna77/CI-CD-failure-Investigation/actions/runs/51959969503
+  branch protection endpoint                    401 Requires authentication; **Planned**
+```
+
+### Defects found and fixed during Phase 19
+
+- `docs/security/SECURITY_ARCHITECTURE.md` had an unclosed fenced code block
+  before the Phase 17 runtime checks and stale "Trivy not verified" notes;
+  fixed the fence and updated verification text (Trivy/SBOM are verified
+  locally and in CI; Docker Scout is still unused; public TLS is unprovisioned).
+- Stale cross-document statements updated: `README.md` status, `RUNBOOK.md`
+  deploy note (CI runs on pushes/PRs; branch protection still **Planned**), and
+  threat model wording that listed digest-pinned base images as implemented
+  for T18 (only scanner images are digest-pinned; application base images
+  remain tags with digest pinning **Planned**).
+- No backend, frontend, E2E, CI, container or deployment code defects were found
+  in this validation pass.
+
+### Not done in Phase 19 (tracked, not claimed)
+
+- No live GitHub OAuth/App/webhook end-to-end flow, real S3 bucket, public
+  host/DNS/TLS/WAF or staging environment was available; those remain
+  unverified here and documented as **Planned**/staging follow-ups.
+- Branch protection/required-checks enforcement, dependency-review action,
+  CodeQL/SARIF upload, secret scanning/push protection, registry publishing,
+  image signing/attestation, digest pinning of application/service images and
+  automated CD remain **Planned** (need repository admin/registry/credentials).
+- Stateful PostgreSQL/Redis container hardening, TLS to datastores, secret
+  manager, encrypted offsite backups, centralized log shipping/metrics/
+  tracing/alerting and multi-host/autoscaling remain **Planned**.
+- Browser validation of the production stack covers the built SPA's
+  unauthenticated login route, CSP/security headers and API proxy; the full
+  authenticated seeded Playwright suite runs against the isolated stack
+  (locally and in CI), not against production Compose.
+
 ## Security integration
 
 ### Threat model
 
 `docs/security/THREAT_MODEL.md`: 24 threats, 9 trust boundaries, risk register
-(v1.14, through Phase 18).
+(v1.15, through Phase 19).
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T06
 (backend ANSI/control stripping, bounded evidence, React text rendering and
@@ -1845,10 +1965,11 @@ verified with `docker inspect`, HTTP probes and database privilege probes (see
    OAuth/App credentials exist locally, so live GitHub webhook -> worker ->
    report on the production stack has not been exercised.
 7. Dockerfile and Compose base images are version-pinned tags but not
-   digest-pinned; CI now builds and scans both app images with Trivy and
-   uploads CycloneDX SBOMs, but image signing/digest pinning and registry
-   publishing remain **Planned**. Branch protection and remote Actions run
-   enforcement require repository admin settings and are **Planned**.
+   digest-pinned; CI builds and scans both app images with Trivy and uploads
+   CycloneDX SBOMs, but image signing/digest pinning and registry publishing
+   remain **Planned**. Branch protection and required-check enforcement require
+   repository admin settings and are **Planned**; remote CI itself was observed
+   successful on `5436c56` (run `51959969503`).
 
 ## Technical debt
 
@@ -1873,7 +1994,7 @@ verified with `docker inspect`, HTTP probes and database privilege probes (see
 | Inline synchronous investigate endpoint remains | Manual fallback for local development; production requires `ORCHESTRATION_BACKEND=celery` (Compose sets it) | Continuous, documented |
 | Live GitHub webhook -> worker -> report not run end to end | Integration tests use fake HTTP transports; Playwright E2E verifies a seeded queued investigation completed by a real Celery worker on isolated Redis; real credentials unavailable | Staging |
 | Local log storage is single-host only | Shared `log_data` volume between API/worker on one host; multi-host requires S3 or shared volume | Multi-host |
-| Browser E2E runs in CI only against the isolated seeded stack, not production Compose | CI `Playwright E2E` job uses PostgreSQL/Redis services, `cifi_e2e`, Chromium and a real Celery worker; production stack smoke-tested separately with Playwright locally | Continuous |
+| Browser E2E runs in CI only against the isolated seeded stack, not production Compose | CI `Playwright E2E` job uses PostgreSQL/Redis services, `cifi_e2e`, Chromium and a real Celery worker; production stack smoke-tested separately with a Playwright/Chromium login + CSP check locally (Phase 17/19) | Continuous |
 | Image signing/digest pinning/registry publishing not done; PostgreSQL/Redis containers not fully hardened; no TLS to datastores; no secret manager/offsite backup automation; no public TLS proxy/WAF | CI builds/scans app images with Trivy and uploads CycloneDX SBOMs (0 fixable HIGH/CRITICAL locally); app containers are non-root/read-only/cap_drop ALL/no-new-privileges with internal datastores and least-privilege DB role; host `.env.production` is `0600`; no registry/key/secret manager/TLS cert/offsite storage credentials available locally | Continuous / production hardening |
 | API reference JSON examples are hand-written | OpenAPI snapshot and schema/path drift tests guard routes; examples mirror tested responses but are not separately schema-validated | Continuous |
 | No live GitHub execution of every curl example | OAuth/App credentials unavailable locally; routes/schemas are covered by integration tests with fakes | Staging |
@@ -1907,19 +2028,15 @@ verified with `docker inspect`, HTTP probes and database privilege probes (see
 
 ## Next implementation task
 
-**Phase 19 - Final integration & validation**:
+**Phase 20 - Documentation & repository quality**:
 
-1. Re-run the complete backend, frontend, Playwright E2E, security scan,
-   container scan/SBOM and production-style Compose smoke checks after Phase 18
-   docs and workflow changes; record exact results.
-2. Validate the CI workflow end to end on GitHub (observe actual Actions run
-   conclusions via public API/UI) and confirm every required check passes;
-   record real outcomes/gaps, including branch protection as **Planned** if
-   admin rights remain unavailable.
-3. Exercise cross-component flows on the production-style stack where possible
-   without live credentials (health/readiness, SPA/API proxy, CSP, metrics
-   protection, migrations/runtime role, backup/restore) and re-verify no
-   secrets are committed or emitted.
-4. Produce a consolidated Phase 19 verification report in
-   `DEVELOPMENT_PROGRESS.md` / docs, fixing any defects found before final
-   documentation (Phase 20) and repository sync (Phase 21).
+1. Audit every document for stale phase wording, broken links/fences and
+   consistency with the verified Phase 19 state; update README, ADRs,
+   architecture, API, database, security, deployment and CI docs as needed.
+2. Confirm API reference/OpenAPI snapshot, repo layout/tree documentation,
+   contribution/runbook guidance, `.env.example`, `.gitignore`, `.dockerignore`
+   and license/metadata files are accurate and clean.
+3. Re-run affected tests/docs checks, commit with a conventional message and
+   push; observe the resulting GitHub Actions run and record exact results.
+4. Then proceed to Phase 21 final repository sync (branch/status check, remote
+   alignment, final verification summary).
