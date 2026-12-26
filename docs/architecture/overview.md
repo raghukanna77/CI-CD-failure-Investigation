@@ -37,11 +37,12 @@ api  ->  services  ->  repositories  ->  models  ->  db  ->  core
 `core` never imports `api` or `services`. This is what prevents the circular
 imports that appear when exception handlers live next to exception classes.
 
-### Health endpoints live outside `/api/v1`
+### Health and metrics endpoints live outside `/api/v1`
 
-`/health` and `/health/ready` are infrastructure contracts. Load balancers and
-orchestrators consume them; versioning them with the product API would mean a
-v2 release could break probes. Business endpoints will live under `/api/v1`.
+`/health`, `/health/ready` and `/metrics` are infrastructure contracts. Load
+balancers, orchestrators and Prometheus scrapers consume them; versioning them
+with the product API would mean a v2 release could break probes or dashboards.
+Business endpoints live under `/api/v1`.
 
 ## Request lifecycle
 
@@ -99,13 +100,46 @@ would turn a short database outage into a crash loop.
 - `alembic.ini` contains no URL; `alembic/env.py` reuses `Settings`, so
   migrations and the app cannot drift onto different databases.
 
-## Logging
+## Logging and observability (Phase 16)
 
-- Development: `2026-11-19 10:00:00 INFO app.main | message`
-- Production: one JSON object per line (`timestamp`, `level`, `logger`,
-  `message`, optional `exception`).
-- Database probe failures are logged server-side with `exc_info=True`; the
-  client only sees `database_unavailable`.
+- **Formats:** development uses a readable text format; production emits one
+  JSON object per line (`timestamp`, `level`, `logger`, `message`,
+  `request_id`, optional `exception` and structured fields).
+- **Structured events:** `log_event(logger, level, event, **fields)` attaches
+  safe lower-case fields. The formatter drops unsafe field names, redacts
+  sensitive key names, recursively sanitises nested mappings/lists with
+  bounded depth/size, strips control characters, truncates values/messages and
+  applies the same pattern-based secret redaction used for CI logs.
+- **Request correlation:** every response carries `X-Request-ID` (validated
+  `[A-Za-z0-9._-]{1,64}` or generated). `RequestObservabilityMiddleware`
+  emits one `http.request.completed` access event per request with method,
+  matched route template (or `unmatched`), status and duration; health probes
+  and `/metrics` scrapes are skipped. Query strings, headers, IPs, user ids
+  and tenant ids are never logged.
+- **Worker correlation:** `CeleryTaskDispatcher` propagates the request id in
+  Celery task `headers`; task wrappers bind it into the same `ContextVar` (or
+  fall back to the Celery task id) and emit structured task start/finish/retry
+  events with safe ids, outcome enums, counts and durations. Worker logging is
+  configured with the same formatter in `build_worker_context`.
+- **Metrics:** `app/core/metrics.py` is a dependency-free, thread-safe,
+  bounded Prometheus text registry. `GET /metrics` exposes HTTP request
+  counters/duration histogram/in-flight gauge, rate-limit rejections and
+  backend errors, readiness outcomes, webhook outcomes, investigation outcomes
+  and purged log counts. Labels use fixed enums or route templates, never raw
+  paths, ids, IPs, tokens or log content; each metric caps distinct series.
+  Metrics are per process and reset on restart.
+- **Metrics access:** enabled by default in development/test; disabled in
+  production unless `METRICS_ENABLED=true` and `METRICS_BEARER_TOKEN` are set
+  (startup validation rejects enabling without a token). Requests must send
+  `Authorization: Bearer <token>` (constant-time digest comparison); responses
+  use `Cache-Control: no-store`. Restrict `/metrics` at the ingress/network
+  layer as well.
+- **Probes:** database probe failures are logged server-side with
+  `exc_info=True`; the client only sees `database_unavailable`.
+- **Not built yet:** centralized log shipping/retention, distributed tracing
+  spans, an error-tracking SDK (no collector/credentials), worker HTTP metrics
+  endpoints, and audit-log retention/purge. See
+  [ADR-0006](adr/0006-observability.md).
 
 ## Deliberate non-decisions (Phase 1)
 
@@ -114,7 +148,7 @@ would turn a short database outage into a crash loop.
 | Async SQLAlchemy | Sync sessions run in FastAPI's threadpool; async adds test and reasoning complexity with no current benefit. | When concurrent log downloads dominate |
 | Redis / Celery | Nothing is long-running yet. | Phase 11 (webhook/log workers) |
 | Repository base class | No aggregate exists to justify it. | Phase 3 |
-| `/metrics` | Observability is added when there is something meaningful to measure. | Phase 16 |
+| `/metrics` | Implemented Phase 16 as a dependency-free Prometheus text endpoint with bounded labels and production bearer-token/disabled-by-default guard. | Implemented Phase 16 |
 | Request-ID middleware | Useful, but not required by any current consumer. | Implemented Phase 1 |
 
 ## Scaling path (future)

@@ -32,6 +32,7 @@ from app.analysis.hypotheses import (
 )
 from app.core.config import Settings
 from app.core.exceptions import LogExpiredError
+from app.core.metrics import record_investigation_outcome
 from app.models.enums import EvidenceSource, InvestigationStatus
 from app.models.investigation import (
     EvidenceItem,
@@ -329,6 +330,7 @@ def classify_run(
         and not force
         and existing_report.engine_version == ENGINE_VERSION
     ):
+        record_investigation_outcome("inline", "existing")
         return existing_report
 
     current = now or _utcnow()
@@ -373,4 +375,5 @@ def classify_run(
     job.failure_count = 0
     job.task_id = None
     db.flush()
+    record_investigation_outcome("inline", "completed")
     return report

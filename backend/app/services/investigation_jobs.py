@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.exceptions import ConflictError
+from app.core.metrics import record_investigation_outcome
 from app.models.enums import InvestigationStatus
 from app.models.investigation import InvestigationJob, InvestigationReport
 from app.models.workflow import WorkflowRun
@@ -501,6 +502,7 @@ def execute_investigation_job(
             type(exc).__name__,
         )
         failure = _safe_record_failure(session_factory, run_id=run_id, now=now or _utcnow())
+        record_investigation_outcome("worker", "failed")
         return ExecutionResult(
             outcome="failed",
             should_retry=failure.should_retry if failure is not None else True,
@@ -508,6 +510,7 @@ def execute_investigation_job(
         )
 
     if begin.outcome != "started":
+        record_investigation_outcome("worker", begin.outcome)
         return ExecutionResult(outcome=begin.outcome)
 
     try:
@@ -528,11 +531,13 @@ def execute_investigation_job(
             type(exc).__name__,
         )
         failure = _safe_record_failure(session_factory, run_id=run_id, now=now or _utcnow())
+        record_investigation_outcome("worker", "failed")
         return ExecutionResult(
             outcome="failed",
             should_retry=failure.should_retry if failure is not None else True,
             error_code=INVESTIGATION_FAILED_CODE,
         )
+    record_investigation_outcome("worker", "completed")
     return ExecutionResult(outcome="completed")
 
 

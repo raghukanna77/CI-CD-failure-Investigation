@@ -1,6 +1,6 @@
 # Development progress
 
-Last updated: 2026-12-23
+Last updated: 2026-12-26
 
 ## Phase status
 
@@ -18,12 +18,12 @@ Last updated: 2026-12-23
 | 9 | Historical comparison | **Complete** |
 | 10 | Evidence & root-cause hypotheses | **Complete** |
 | 11 | Investigation orchestration (Celery/Redis) | **Complete** |
-| 12 | Frontend application | Next |
-| 13 | API design & documentation | Not started |
-| 14 | Testing & quality engineering | Not started |
-| 15 | Security hardening | In progress (continuous) |
-| 16 | Observability & reliability | Partial (structured logs, request IDs) |
-| 17 | Dockerization & deployment | Not started |
+| 12 | Frontend application | **Complete** |
+| 13 | API design & documentation | **Complete** |
+| 14 | Testing & quality engineering | **Complete** |
+| 15 | Security hardening | **Complete** (continuous) |
+| 16 | Observability & reliability | **Complete** |
+| 17 | Dockerization & deployment | Next |
 | 18 | CI/CD | Not started |
 | 19 | Final integration & validation | Not started |
 | 20 | Documentation & repository quality | In progress |
@@ -1323,12 +1323,119 @@ frontend:
 - Live GitHub OAuth/App/webhook -> worker E2E and observability (Phase 16),
   deployment (Phase 17), CI/CD (Phase 18) remain.
 
+## Phase 16 - observability: structured logs, metrics and task correlation (complete)
+
+### Why / what / how
+
+- **Structured logging** (`app/core/logging.py`): `log_event` attaches safe
+  lower-case fields; `JsonFormatter` merges only allowlisted field names,
+  redacts sensitive key names, recursively sanitises nested mappings/lists
+  with bounded depth (3) and item count (20), strips control characters,
+  truncates values to 512 chars and messages to 2048 chars, and applies the
+  existing pattern-based CI-log secret redaction to messages, field values and
+  exception text. Local text output also redacts secret shapes. Redaction is
+  defence in depth; callers must still avoid logging secrets.
+- **Request observability** (`RequestObservabilityMiddleware`): one
+  `http.request.completed` event and bounded HTTP metrics per request using
+  normalised method, matched route template (or `unmatched`) and status code;
+  health probes and `/metrics` scrapes are skipped. Query strings, headers,
+  IPs, user ids and tenant ids are never logged or labelled. Middleware order
+  is `RequestID -> RequestObservability -> SecurityHeaders -> CORS ->
+  RateLimit -> CSRF -> BodySizeLimit -> app`.
+- **Metrics registry** (`app/core/metrics.py`): dependency-free, thread-safe,
+  bounded Prometheus text registry (counters, gauges, histograms). Domain
+  labels are fixed enums; HTTP labels are method/route template/status; each
+  metric caps distinct series (overflow folds into `other`). Metrics are per
+  process and reset on restart. Instrumented: HTTP request count/duration/
+  in-flight, rate-limit rejections and limiter backend errors, readiness
+  outcomes, webhook events by normalised event/outcome, investigation outcomes
+  by mode/outcome, purged log counts.
+- **`GET /metrics`** (`app/api/metrics.py`): enabled in development/test by
+  default; disabled in production unless `METRICS_ENABLED=true` and
+  `METRICS_BEARER_TOKEN` (16-256 chars, `SecretStr`, validated without
+  echoing) are configured. When a token is configured, requests require
+  `Authorization: Bearer <token>` compared as SHA-256 digests in constant
+  time; responses use `Cache-Control: no-store`. `/metrics` is not covered by
+  the `/api/v1` rate-limit buckets and must be restricted at ingress/network.
+- **Celery correlation** (`app/orchestration/dispatcher.py`,
+  `app/orchestration/tasks.py`, `app/orchestration/worker.py`): dispatcher
+  propagates the current request id in Celery task `headers` (not task
+  arguments); task wrappers bind it (or fall back to the Celery task id) and
+  emit structured start/finish/retry events with safe ids, outcome enums,
+  counts and durations; worker logging uses the same formatter.
+- **Alternatives documented** in `docs/adr/0006-observability.md`: rejected
+  `prometheus_client` dependency, OpenTelemetry collector, Sentry SDK, raw
+  path labels and always-public metrics.
+
+### Implemented files
+
+- `backend/app/core/metrics.py`, `backend/app/api/metrics.py`.
+- Updates to `app/core/logging.py`, `app/core/request_context.py`,
+  `app/core/config.py`, `app/api/middleware.py`, `app/main.py`,
+  `app/security/rate_limit.py`, `app/services/health.py`,
+  `app/services/webhooks.py`, `app/services/investigations.py`,
+  `app/services/investigation_jobs.py`, `app/orchestration/dispatcher.py`,
+  `app/orchestration/tasks.py`, `app/orchestration/worker.py`.
+- Tests: `tests/unit/test_logging.py`, `tests/unit/test_metrics.py`,
+  `tests/integration/test_observability_api.py`, additions to
+  `tests/unit/test_config.py`, `tests/unit/test_orchestration.py`,
+  `tests/integration/test_webhooks.py`,
+  `tests/integration/test_orchestration_jobs.py`.
+- Docs/config: `.env.example` metrics settings, `docs/api/README.md`,
+  regenerated `docs/api/openapi.json` (30 paths), `docs/adr/0006-observability.md`,
+  architecture overview, threat model v1.12, security architecture v1.11,
+  README/CHANGELOG.
+
+### Verification (actually run)
+
+```text
+backend (with .env sourced and TEST_DATABASE_URL -> cifi_test):
+  uv run ruff format --check app tests scripts   142 files already formatted
+  uv run ruff check app tests scripts            All checks passed!
+  uv run mypy app                                Success: no issues found in 94 source files
+  uv run pytest -o addopts="" -q                 544 passed, 1 warning in 32.77s
+                                                 (known Starlette httpx deprecation warning)
+  uv run alembic check                           No new upgrade operations detected.
+  uv run --with pip-audit pip-audit              No known vulnerabilities found
+  uvx bandit -q -r app                           clean
+
+frontend:
+  npm run typecheck                              clean (app + E2E tsconfig)
+  npm run lint                                   clean
+  npm test                                       3 files, 12 tests passed in 1.10s
+  npm run build                                  succeeded (45 modules; JS 307.36 kB, CSS 14.85 kB)
+  npm audit --audit-level=high                   found 0 vulnerabilities
+  npm run test:e2e                               4 passed (6.5s)
+    ✓ unauthenticated visitors are sent to the GitHub login entry point
+    ✓ developer monitors, reads a run report and hostile log text stays text
+    ✓ developer queues an investigation completed by a real Celery worker
+    ✓ viewer sees read-only controls, can read a report and can sign out
+```
+
+### Not done in Phase 16 (tracked)
+
+- No centralized log shipping/retention policy; logs are structured/redacted
+  on stdout and retention/aggregation depends on the deployment log platform.
+- No distributed tracing spans or error-tracking SDK (no collector/credentials
+  locally); request/task correlation plus structured exception logs are the
+  baseline.
+- Metrics are per process; Celery workers do not expose an HTTP metrics
+  endpoint yet (worker outcomes are visible through correlated structured
+  logs; the investigation outcome metric is recorded in the worker process
+  and in the API process for inline runs).
+- `/metrics` is not covered by the `/api/v1` rate-limit buckets; restrict it
+  at ingress/network when enabled. The metrics bearer token is static.
+- Audit-log retention/purge and DB-level append-only grants remain open
+  (Phase 15 gap).
+- Live GitHub OAuth/App/webhook -> worker E2E, deployment (Phase 17), CI/CD
+  (Phase 18) remain.
+
 ## Security integration
 
 ### Threat model
 
-`docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register
-(v1.11, through Phase 15).
+`docs/security/THREAT_MODEL.md`: 23 threats, 9 trust boundaries, risk register
+(v1.12, through Phase 16).
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T06
 (backend ANSI/control stripping, bounded evidence, React text rendering and
@@ -1355,7 +1462,11 @@ with bounded in-process fallback + body caps + webhook HMAC + post-commit queue
 handoff; no edge/WAF or per-tenant quotas), T18 planned (Phase 17), T19
 partial (deterministic parser/classifier/comparison/evidence/hypotheses treat
 log text as data; hypothesis descriptions never echo excerpts; LLM adapter not
-built).
+built), T24 implemented with residual limits (structured logs redact/bound
+fields and secret shapes; `/metrics` disabled by default in production and
+bearer-token protected when enabled; bounded metric labels/cardinality;
+validated task request-id correlation; no log shipping/worker metrics endpoint
+yet and `/metrics` needs ingress restriction).
 
 ### Baseline scans
 
@@ -1397,6 +1508,9 @@ found 0 vulnerabilities
 | No `import-linter` boundary enforcement | Modules still small | Phase 12+ |
 | Rate limits are per-IP; no edge/WAF or per-tenant task quota | Auth/webhook/mutation/read buckets are covered by Redis-backed per-IP limits with in-process fallback; NAT clients share budgets and authenticated members can still enqueue bounded work up to the request rate | Phase 17 deployment / post-15 |
 | Audit logs have no automated retention/purge or DB-level append-only grant | Rows are insert-only by application behaviour, tenant-scoped for admin reads, and bounded/sanitised; a compromised runtime DB role could still edit rows until least-privilege grants are added | Post-15 / Phase 17 |
+| No centralized log shipping/retention, tracing or error-tracking SDK | Structured/redacted logs go to stdout with `request_id` correlation; aggregation/retention depends on the deployment log platform. No OpenTelemetry/Sentry collector or credentials exist locally | Phase 17+ |
+| Metrics are per process; no worker HTTP metrics endpoint | API `/metrics` is bounded and production-protected; Celery worker outcomes are visible via correlated structured logs (and the API-process metric for inline runs) | Phase 17+ |
+| `/metrics` is not covered by `/api/v1` rate limits | Disabled by default in production and bearer-token protected when enabled; must be restricted at ingress/network | Phase 17 |
 | Webhook metadata ingestion is synchronous | Investigation execution is handed off to the queue after commit in Celery mode; per-IP webhook rate limit bounds request bursts | Continuous |
 | Installation token cache is per process | Each API/worker process mints its own token; acceptable at current scale | Phase 17 |
 | S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
@@ -1434,17 +1548,16 @@ found 0 vulnerabilities
 
 ## Next implementation task
 
-**Phase 16 - Observability**:
+**Phase 17 - Dockerization & deployment**:
 
-1. Add structured logging/request correlation across API and Celery tasks with
-   secret-safe fields (extend the existing request-id/context logging and
-   audit trail without duplicating sensitive data).
-2. Add operational metrics/instrumentation for request rates/errors/latency,
-   rate-limit rejections, DB/Redis readiness, webhook processing and
-   investigation job outcomes (choose a minimal dependency footprint; document
-   alternatives and cardinality/label security constraints).
-3. Add health/diagnostics and error-tracking readiness appropriate for the
-   modular monolith + workers, with tests and docs; keep logs free of tokens,
-   raw payloads and unbounded user input.
-4. Update threat model/security architecture for any new exposure surface and
-   run the full backend/frontend/E2E verification gates.
+1. Add backend API, Celery worker and Beat Dockerfiles (non-root user,
+   read-only rootfs where practical, `cap_drop: ALL`, healthchecks, pinned
+   base images) and extend Compose with API/worker/beat/frontend services.
+2. Add production deployment wiring: static frontend serving with restrictive
+   CSP/security headers, reverse-proxy/ingress notes (including restricting
+   `/metrics`), environment/secret configuration, migration job, and
+   least-privilege PostgreSQL runtime role (audit append-only grants).
+3. Document deployment topology, health/readiness/metrics scraping, backup/
+   restore and operational runbooks; keep unimplemented controls labelled
+   **Planned**.
+4. Run full backend/frontend/E2E verification gates and record real outputs.

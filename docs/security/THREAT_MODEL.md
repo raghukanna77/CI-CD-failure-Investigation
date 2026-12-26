@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.11
+- **Version:** 1.12
 - **Date:** 2026-12-26
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 15
-  and the planned Phase 16-17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 16
+  and the planned Phase 17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,7 +11,7 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 15)
+### Implemented today (through Phase 16)
 
 ```
 Developer ──HTTPS/HTTP──> React SPA (Vite dev server in development)
@@ -22,8 +22,10 @@ Developer ──HTTPS/HTTP──> React SPA (Vite dev server in development)
                           FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
                                │                        └─ durable investigation_jobs, log metadata, reports/classifications/comparisons/evidence/hypotheses, append-only audit_logs
                                │                        └─ rate-limit counters in Redis when REDIS_URL is set (in-process fallback otherwise)
+                               ├── RequestID -> RequestObservability -> SecurityHeaders -> CORS -> RateLimit -> CSRF -> BodySizeLimit
                                ├── RateLimitMiddleware    (fixed-window per-IP limits -> 429 rate_limited)
                                ├── /health, /health/ready
+                               ├── /metrics               (Prometheus text; disabled in production by default, bearer token when enabled)
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
                                ├── /api/v1/organizations/*, /api/v1/repositories/* (+ admin audit-logs read)
                                ├── /api/v1/repositories/*/runs, /jobs, /log, /log/analysis
@@ -52,9 +54,12 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
   `evidence_items`/`root_cause_hypotheses`/`hypothesis_evidence`; durable
   investigation jobs with idempotent enqueue, worker locking, bounded retries,
   stale recovery and scheduled expired-log purge; fixed-window rate limiting
-  keyed by resolved client IP (Redis-backed with in-process fallback); and
+  keyed by resolved client IP (Redis-backed with in-process fallback);
   append-only, tenant-scoped audit events with actor/IP attribution and an
-  admin-only read endpoint. Redis is a JSON-only broker with no result backend;
+  admin-only read endpoint; and structured redacted logs with request/task
+  correlation plus a bounded, dependency-free Prometheus metrics endpoint
+  (`/metrics`, disabled in production by default and bearer-token protected
+  when enabled). Redis is a JSON-only broker with no result backend;
   PostgreSQL remains the source of truth.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
   (`docker-compose.yml`). Log bodies live in local filesystem storage
@@ -73,6 +78,9 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 - Application containers (Phase 17).
 - Automatic audit-log retention/purge and per-tenant task quotas (tracked
   post-Phase-15; audit rows are append-only with no API update/delete).
+- Centralized log shipping/retention, worker HTTP metrics endpoints,
+  distributed tracing/error-tracking SDKs, and ingress/network restriction of
+  `/metrics` (Phase 17+).
 
 Threats below cover both what exists and what is about to be built, because
 security decisions made in Phase 3-6 are expensive to reverse.
@@ -94,6 +102,8 @@ security decisions made in Phase 3-6 are expensive to reverse.
 | A10 | Webhook secret | `.env` / platform secret store | Critical | Forge workflow events without it |
 | A11 | OAuth client secret | `.env` / platform secret store | Critical | Impersonate the app to GitHub |
 | A12 | Ownership / tenancy records | PostgreSQL | High | Wrong checks cause cross-tenant disclosure |
+| A13 | Operational logs and metrics | stdout/log collector and `/metrics` | Medium | Could reveal topology, request patterns or secrets if fields/labels are not bounded/redacted |
+| A14 | Metrics bearer token | `.env` / platform secret store (`SecretStr`) | High | Grants access to operational metrics when `/metrics` is enabled |
 
 ## 3. Trust boundaries
 
@@ -318,8 +328,16 @@ Planned / Accepted.
   contexts contain only bounded identifiers/enums/booleans (no raw logs,
   tokens, cookies, IP is bounded to 45 chars, User-Agent to 512 chars and
   control characters stripped) and audit responses are covered by the OpenAPI
-  secret-field contract tests. New secret-bearing code (GitHub keys, tokens)
-  must reuse `SecretStr`.
+  secret-field contract tests. Phase 16 structured logging adds allowlisted
+  field names, sensitive-key redaction, recursive bounded sanitisation
+  (depth/size), control-character stripping, value/message truncation and
+  pattern-based secret redaction for messages, fields and exception text;
+  access logs use route templates and skip probes/metrics. Tests:
+  `tests/unit/test_logging.py`,
+  `tests/integration/test_observability_api.py`. Residual risk: redaction is
+  pattern-based and callers must still avoid logging secrets; there is no
+  centralized log retention/shipping policy yet. New secret-bearing code
+  (GitHub keys, tokens, metrics token) must reuse `SecretStr`.
 
 ### T09 — Cross-tenant object access / IDOR (Information disclosure) — Critical
 
@@ -454,19 +472,31 @@ Planned / Accepted.
   TLS and least-privilege deployment are implemented in Phase 17. There is no
   per-tenant task quota yet.
 
-### T12 — Excessive information in health/docs (Information disclosure) — Low
+### T12 — Excessive information in health/docs/metrics (Information disclosure) — Low
 
-- **Component:** `/health`, `/health/ready`, `/docs`, `/openapi.json`.
+- **Component:** `/health`, `/health/ready`, `/metrics`, `/docs`,
+  `/openapi.json`.
 - **Scenario:** readiness detail reveals database hostnames or versions; docs
-  expose internal endpoints in production.
+  or metrics expose internal endpoints/topology in production.
 - **Impact:** reconnaissance only.
 - **Mitigation (implemented):** health responses contain only status, service,
   version, environment and a boolean database check; DB errors are logged
-  server-side only.
+  server-side only. `/metrics` is disabled in production by default
+  (`METRICS_ENABLED` unset/false -> `404`), requires `METRICS_BEARER_TOKEN`
+  when enabled (constant-time digest comparison, `Cache-Control: no-store`),
+  and exposes only bounded labels (method, route template/`unmatched`, status,
+  fixed enums) with no tenant/user ids, IPs, raw paths, query strings, tokens,
+  bodies or log content.
 - **Verification test:** `backend/tests/integration/test_health_endpoints.py`
-  asserts no `password`, `database` (connection detail) or exception text.
-- **Status:** **Implemented** for payload content and for disabling docs in
-  production by default (`docs_enabled_resolved`, `DOCS_ENABLED` override).
+  asserts no `password`, `database` (connection detail) or exception text;
+  `backend/tests/integration/test_observability_api.py` asserts metrics
+  disabled/bearer-token enforcement, production defaults, no path/query
+  leakage and bounded labels.
+- **Status:** **Implemented** for payload content, metrics access control and
+  disabling docs in production by default (`docs_enabled_resolved`,
+  `DOCS_ENABLED` override). Residual risk: `/metrics` is per-process and not
+  covered by the `/api/v1` rate-limit buckets; restrict it at the
+  ingress/network layer when enabled. See T24.
 
 ### T13 — Unbounded log download/parse (Denial of service) — High
 
@@ -571,6 +601,38 @@ Planned / Accepted.
   budget; in-process fallback is per worker process; there is no edge/WAF DDoS
   protection yet; API/webhook ingestion still executes bounded synchronous DB
   handling. No per-tenant task quota exists yet.
+
+### T24 — Metrics/log telemetry exposure or cardinality abuse (Information disclosure / Denial of service) — Medium
+
+- **Component:** `GET /metrics`, structured logs, Celery task correlation.
+- **Scenario:** an exposed metrics endpoint reveals tenant ids, tokens or raw
+  paths; attacker-controlled paths/events create unbounded metric series and
+  exhaust memory; logs capture secrets, raw webhook payloads or unbounded
+  user input; a forged task header injects newlines into worker logs.
+- **Impact:** information disclosure, memory exhaustion, log injection.
+- **Mitigation (implemented):** `/metrics` is disabled in production by
+  default and requires a `SecretStr` bearer token (16-256 chars, SHA-256
+  digest comparison) when enabled; responses use `Cache-Control: no-store`.
+  Metric labels are fixed enums or registered route templates (raw paths
+  become `unmatched`), label values are control-stripped/truncated and each
+  metric caps distinct series (overflow folds into `other`). Logs use
+  allowlisted field names, sensitive-key redaction, recursive bounded
+  sanitisation, control-character stripping, truncation and pattern-based
+  secret redaction; access logs skip probes/metrics and never include query
+  strings/headers/IPs/user or tenant ids. Task request ids are validated
+  (`[A-Za-z0-9._-]{1,64}`) before binding, with the Celery task id as
+  fallback; task logs contain only safe ids, outcome enums, counts and
+  durations.
+- **Verification tests:** `tests/unit/test_metrics.py`,
+  `tests/unit/test_logging.py`,
+  `tests/integration/test_observability_api.py`,
+  `tests/unit/test_orchestration.py`, `tests/unit/test_config.py`.
+- **Status:** **Implemented — Phase 16**, with residual limits. Metrics are
+  per process (no worker HTTP endpoint yet); `/metrics` is not rate-limited by
+  the `/api/v1` buckets and must be restricted at ingress/network; there is no
+  centralized log shipping/retention or tracing/error-tracking SDK; the
+  metrics bearer token is static (rotation is a deployment/secret-manager
+  concern); pattern-based log redaction can miss bespoke secrets.
 
 ### T16 — SQL injection (Elevation of privilege) — Medium
 
@@ -707,6 +769,9 @@ Planned / Accepted.
 | Webhook payloads stored verbatim (bounded by `WEBHOOK_MAX_BODY_BYTES`) | Payloads of ignored events are retained in `webhook_deliveries` until retention jobs exist | Phase 6/11 |
 | Webhook metadata ingestion is synchronous in the request | Investigations are handed off to Celery after commit in celery mode, but bursts still hold DB connections briefly; per-IP webhook limit bounds request rate | Continuous |
 | No automatic audit-log retention/purge | `audit_logs` is append-only and admin/tenant-scoped, but rows (IP/User-Agent/bounded context) accumulate until a retention job exists | Post-Phase-15 observability |
+| No centralized log shipping/retention, tracing or error-tracking SDK | Logs are structured/redacted on stdout and correlated by `request_id`; retention/aggregation depends on the deployment log platform. No OpenTelemetry/Sentry collector or credentials exist locally | Phase 17+ |
+| Metrics are per process and `/metrics` is not rate-limited | Multiple API workers need per-instance scraping/aggregation; Celery workers expose outcomes through correlated logs (no HTTP metrics endpoint yet). Restrict `/metrics` at ingress/network when enabled | Phase 17+ |
+| Metrics bearer token is static | Token is a `SecretStr` validated at startup; rotation requires a restart/secret-manager update | Deployment concern |
 | Workflow metadata is ingested for every installation repository | Storage grows for unmonitored repos; investigation auto-enqueue filters by `monitoring_enabled` | Continuous, documented |
 | Installation tokens cached per process | API and worker processes each mint one token; unlink removes local rows but GitHub token expires on its TTL | Phase 17 |
 | Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
@@ -746,7 +811,8 @@ Planned / Accepted.
 | T16 | SQL injection | Medium | Implemented by construction | - |
 | T18 | Container privilege | Medium | Planned | 17 |
 | T20 | Malicious agent skill | Medium | Partial | now |
-| T12 | Health/docs disclosure | Low | Implemented / partial | 10 |
+| T12 | Health/docs/metrics disclosure | Low | **Implemented** (metrics disabled by default in production + bearer token when enabled; ingress restriction pending) | 10/16 |
+| T24 | Metrics/log telemetry exposure or cardinality abuse | Medium | **Implemented** (bounded labels/cardinality, redacted logs, validated task correlation; no log shipping/worker metrics endpoint yet) | 16 |
 
 ## 9. Review triggers
 
@@ -759,6 +825,7 @@ Re-run this threat model when:
 - the broker/worker topology or queue tasks change (Phase 11),
 - frontend routes, client-side rendering or CSRF/CORS handling change (Phase 12),
 - rate limits, audit events, proxy trust or HTTP middleware change (Phase 15),
-- observability/retention behaviour changes (Phase 16),
+- observability/retention behaviour changes (Phase 16: logs, metrics,
+  `/metrics` access, task correlation),
 - the first container image is built (Phase 17),
 - any new external integration or data store is introduced.

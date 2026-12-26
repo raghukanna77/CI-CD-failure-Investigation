@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,11 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.config import Settings
+from app.core.request_context import (
+    bind_request_id,
+    get_request_id,
+    normalise_request_id,
+)
 from app.orchestration import tasks as tasks_module
 from app.orchestration.celery_app import create_celery_app
 from app.orchestration.constants import (
@@ -145,6 +151,35 @@ def test_build_task_dispatcher_reflects_orchestration_backend() -> None:
     assert isinstance(dispatcher, CeleryTaskDispatcher)
 
 
+def test_celery_dispatcher_propagates_request_id_in_task_headers() -> None:
+    captured: dict[str, object] = {}
+
+    class FakeRegisteredTask:
+        def apply_async(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    fake_app = SimpleNamespace(tasks={INVESTIGATE_TASK_NAME: FakeRegisteredTask()})
+    dispatcher = CeleryTaskDispatcher(fake_app, queue="investigations")  # type: ignore[arg-type]
+    run_id = uuid.uuid4()
+
+    with bind_request_id("req-from-api"):
+        dispatcher.enqueue_investigation(
+            InvestigationTask(run_id=run_id, task_id="task-headers", force=True)
+        )
+
+    assert captured["args"] == [str(run_id), True]
+    assert captured["task_id"] == "task-headers"
+    assert captured["queue"] == "investigations"
+    assert captured["headers"] == {"request_id": "req-from-api"}
+
+    dispatcher.enqueue_investigation(
+        InvestigationTask(run_id=run_id, task_id="task-generated", force=False)
+    )
+    generated_headers = captured["headers"]
+    assert isinstance(generated_headers, dict)
+    assert normalise_request_id(generated_headers["request_id"]) is not None
+
+
 def test_celery_dispatcher_runs_registered_task_eagerly_with_arguments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -257,6 +292,70 @@ def test_investigate_task_retries_with_bounded_exponential_backoff(
     result = tasks_module.investigate_run_task(exhausted, str(run_id), False)  # type: ignore[arg-type]
     assert result == {"status": "failed", "error_code": "investigation_failed"}
     assert exhausted.retry_calls == []
+
+
+def test_investigate_task_binds_propagated_request_id_and_logs_outcome(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = _settings()
+    _stub_context(monkeypatch, settings)
+    observed: list[str | None] = []
+
+    def fake_execute(**_kwargs: object) -> ExecutionResult:
+        observed.append(get_request_id())
+        return ExecutionResult(outcome="completed")
+
+    monkeypatch.setattr(tasks_module, "execute_investigation_job", fake_execute)
+    task = _FakeTask()
+    task.request = SimpleNamespace(
+        id="task-1",
+        retries=0,
+        headers={"request_id": "req-propagated"},
+    )
+    run_id = str(uuid.uuid4())
+
+    with caplog.at_level(logging.INFO, logger="app.orchestration.tasks"):
+        result = tasks_module.investigate_run_task(task, run_id, False)  # type: ignore[arg-type]
+
+    assert result == {"status": "completed", "error_code": ""}
+    assert observed == ["req-propagated"]
+    assert get_request_id() is None
+    finished = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "task.investigation.finished"
+    ]
+    assert len(finished) == 1
+    assert finished[0].outcome == "completed"  # type: ignore[attr-defined]
+    assert finished[0].run_id == run_id  # type: ignore[attr-defined]
+    assert finished[0].duration_ms >= 0  # type: ignore[attr-defined]
+
+
+def test_investigate_task_ignores_invalid_propagated_request_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings()
+    _stub_context(monkeypatch, settings)
+    observed: list[str | None] = []
+
+    def fake_execute(**_kwargs: object) -> ExecutionResult:
+        observed.append(get_request_id())
+        return ExecutionResult(outcome="completed")
+
+    monkeypatch.setattr(tasks_module, "execute_investigation_job", fake_execute)
+    task = _FakeTask()
+    task.request = SimpleNamespace(
+        id="task-2",
+        retries=0,
+        headers={"request_id": "bad id\ninjection"},
+    )
+
+    assert tasks_module.investigate_run_task(task, str(uuid.uuid4()), False) == {  # type: ignore[arg-type]
+        "status": "completed",
+        "error_code": "",
+    }
+    assert observed == ["task-2"]
+    assert get_request_id() is None
 
 
 def test_investigate_task_does_not_retry_success_or_non_retryable_failure(

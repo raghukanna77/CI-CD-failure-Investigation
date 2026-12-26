@@ -5,19 +5,21 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-15 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-16 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
 > hypotheses, Celery/Redis investigation orchestration with durable jobs,
 > retries, recovery and scheduled log purge, the React/TypeScript frontend with
 > CSRF protection, the API reference with a committed OpenAPI snapshot, a
-> Playwright browser E2E suite against an isolated seeded stack, and security
+> Playwright browser E2E suite against an isolated seeded stack, security
 > hardening (fixed-window per-IP rate limiting backed by Redis with an
 > in-process fallback, and append-only audit events with an admin-only
-> tenant-scoped read endpoint) are implemented and tested. Observability
-> (Phase 16), deployment wiring (Phase 17) and CI/CD (Phase 18) are not
-> implemented yet. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> tenant-scoped read endpoint), and observability (structured redacted JSON
+> logs, request/task correlation, bounded Prometheus metrics at `/metrics`
+> with production bearer-token protection) are implemented and tested.
+> Deployment wiring (Phase 17) and CI/CD (Phase 18) are not implemented yet.
+> See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -76,7 +78,16 @@ Security hardening (Phase 15): rate limits apply per resolved client IP
 (`auth`, `webhook`, `mutation`, `read` buckets) with `429 rate_limited` +
 `Retry-After`; check `RATE_LIMIT_*` in `.env.example`. Audit events are readable
 by organisation admins/owners at
-`GET /api/v1/organizations/{organization_id}/audit-logs`. See
+`GET /api/v1/organizations/{organization_id}/audit-logs`.
+
+Observability (Phase 16): production logs are structured JSON with bounded,
+redacted fields and a `request_id` propagated into Celery task headers; every
+response carries `X-Request-ID`. `GET /metrics` exposes bounded Prometheus
+metrics (HTTP, rate-limit, readiness, webhook, investigation, purge). It is
+enabled in development/test and disabled by default in production; enabling it
+in production requires `METRICS_ENABLED=true` and `METRICS_BEARER_TOKEN`
+(`Authorization: Bearer <token>`). See
+[ADR-0006](docs/adr/0006-observability.md) and
 [frontend/README.md](frontend/README.md) for frontend pages, security model
 and commands.
 

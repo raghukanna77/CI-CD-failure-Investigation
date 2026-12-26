@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.api.deps import get_task_dispatcher
 from app.core.config import Settings
 from app.core.dependencies import get_db
+from app.core.metrics import METRICS
 from app.main import create_app
 from app.models import (
     GithubInstallation,
@@ -449,6 +450,23 @@ def test_unknown_event_is_recorded_as_ignored(
         assert delivery is not None
         assert delivery.status is WebhookStatus.IGNORED
         assert delivery.processed_at is not None
+
+
+def test_webhook_outcomes_are_counted_with_bounded_event_labels(
+    api_client: TestClient, world: WebhookWorld
+) -> None:
+    METRICS.reset()
+    try:
+        ignored = _post(api_client, "push", "delivery-metric-ignored", {"ref": "main"})
+        duplicate = _post(api_client, "push", "delivery-metric-ignored", {"ref": "main"})
+
+        assert ignored.status_code == 202
+        assert duplicate.status_code == 200
+        metrics = METRICS.render()
+        assert 'cifi_webhook_events_total{event="other",outcome="ignored"} 1' in metrics
+        assert 'cifi_webhook_events_total{event="other",outcome="duplicate"} 1' in metrics
+    finally:
+        METRICS.reset()
 
 
 def test_secret_and_signature_are_not_logged(

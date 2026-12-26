@@ -27,6 +27,7 @@ from typing import Any, Protocol
 from redis.asyncio import Redis
 
 from app.core.config import Settings
+from app.core.metrics import record_rate_limit_backend_error
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +188,7 @@ class RedisRateLimiter:
             count = int(result[0])
             ttl_ms = int(result[1])
         except Exception as exc:
+            record_rate_limit_backend_error("redis")
             now = self._clock()
             if now - self._last_error_log >= 60:
                 self._last_error_log = now

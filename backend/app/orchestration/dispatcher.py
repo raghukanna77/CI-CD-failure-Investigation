@@ -14,6 +14,7 @@ from typing import Protocol, runtime_checkable
 from celery import Celery
 
 from app.core.config import Settings
+from app.core.request_context import get_request_id, new_request_id
 from app.orchestration.constants import INVESTIGATE_TASK_NAME
 
 
@@ -40,10 +41,13 @@ class CeleryTaskDispatcher:
         # Use the registered task's apply_async so ``task_always_eager`` works
         # in tests; in normal mode this publishes to the configured queue.
         registered = self._app.tasks[INVESTIGATE_TASK_NAME]
+        # Carry the request id in Celery headers (not the task payload) so
+        # worker logs correlate with the API/webhook request that queued work.
         registered.apply_async(
             args=[str(task.run_id), task.force],
             task_id=task.task_id,
             queue=self._queue,
+            headers={"request_id": get_request_id() or new_request_id()},
         )
 
 

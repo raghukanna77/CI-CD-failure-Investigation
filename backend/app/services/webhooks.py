@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.analysis.comparison import FAILED_CONCLUSIONS
 from app.core.config import Settings
+from app.core.metrics import record_webhook_event
 from app.models.enums import AccountType, WebhookStatus
 from app.models.github import Repository
 from app.models.webhook import WebhookDelivery
@@ -89,6 +90,7 @@ def process_webhook_delivery(
     except IntegrityError:
         db.rollback()
         db.info.pop("pending_investigation_tasks", None)
+        record_webhook_event(event_type, "duplicate")
         logger.info("Duplicate webhook delivery ignored (delivery_id=%s)", delivery_id)
         return WebhookOutcome(delivery=None, duplicate=True)
 
@@ -100,6 +102,7 @@ def process_webhook_delivery(
         row.processed_at = datetime.now(UTC)
         db.commit()
         db.info.pop("pending_investigation_tasks", None)
+        record_webhook_event(event_type, "failed")
         logger.warning(
             "Webhook delivery failed validation (delivery_id=%s, event=%s): %s",
             delivery_id,
@@ -110,6 +113,7 @@ def process_webhook_delivery(
     except Exception:
         db.rollback()
         db.info.pop("pending_investigation_tasks", None)
+        record_webhook_event(event_type, "error")
         logger.exception(
             "Webhook delivery raised an unexpected error (delivery_id=%s, event=%s)",
             delivery_id,
@@ -122,6 +126,7 @@ def process_webhook_delivery(
     db.commit()
     pending_tasks = tuple(pending)
     db.info.pop("pending_investigation_tasks", None)
+    record_webhook_event(event_type, status.value)
     logger.info(
         "Webhook delivery handled (delivery_id=%s, event=%s, status=%s)",
         delivery_id,

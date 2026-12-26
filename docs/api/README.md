@@ -164,12 +164,23 @@ client/worker, not a substitute for an edge DDoS/WAF control.
 
 ## Endpoints
 
-### Health
+### Health and observability
 
 | Method | Path | Auth | Success | Notes |
 |---|---|---|---|---|
 | `GET` | `/health` | none | `200 HealthResponse` | Liveness; never touches the database. `{status, service, version, environment}` |
 | `GET` | `/health/ready` | none | `200 ReadinessResponse` or `503 database_unavailable` | Readiness; probes PostgreSQL. `{status, checks: {database: "ok"}}` |
+| `GET` | `/metrics` | none or bearer token | `200` Prometheus text | Per-process operational metrics. Disabled (`404 not_found`) when `METRICS_ENABLED=false`; production defaults to disabled and requires `METRICS_BEARER_TOKEN` (`Authorization: Bearer <token>`) when enabled. Responses use `Cache-Control: no-store`. |
+
+Metrics use bounded labels only: HTTP method, matched route template (or
+`unmatched`), status code, rate-limit bucket, webhook event/outcome,
+readiness check/result, investigation mode/outcome and purge counts. Tenant
+ids, user ids, IP addresses, raw paths, query strings, tokens, request bodies
+and log contents are never metric labels. Health probes and `/metrics` scrapes
+are excluded from HTTP request metrics and access logs. Every response carries
+`X-Request-ID`; structured logs redact recognised secret shapes and bound
+field lengths. Celery workers receive the originating `request_id` in task
+headers and emit correlated task outcome logs.
 
 ### Auth
 
@@ -461,9 +472,10 @@ schema, and verifies every OpenAPI path is documented in this file.
 ```bash
 BASE=http://localhost:8000
 
-# Health
+# Health and metrics
 curl "$BASE/health"
 curl "$BASE/health/ready"
+curl -H "Authorization: Bearer $METRICS_TOKEN" "$BASE/metrics"
 
 # Browser auth (after completing GitHub OAuth in a browser and saving cookies)
 curl -b cookies.txt "$BASE/api/v1/auth/me"

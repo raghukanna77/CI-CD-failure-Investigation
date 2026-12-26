@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.exceptions import ConflictError
+from app.core.metrics import METRICS
 from app.models import (
     AuditLog,
     InvestigationJob,
@@ -911,6 +912,7 @@ def test_worker_completion_records_system_audit_event(
         )
         db.commit()
 
+    METRICS.reset()
     result = execute_investigation_job(
         session_factory=db_factory,
         storage=storage,
@@ -921,6 +923,10 @@ def test_worker_completion_records_system_audit_event(
         now=t0 + timedelta(seconds=10),
     )
     assert result.outcome == "completed"
+    assert (
+        'cifi_investigation_outcomes_total{mode="worker",outcome="completed"} 1' in METRICS.render()
+    )
+    METRICS.reset()
 
     with db_factory() as db:
         run = _get_run(db, world)

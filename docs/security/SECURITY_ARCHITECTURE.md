@@ -1,13 +1,14 @@
 # Security architecture
 
-- **Version:** 1.10
+- **Version:** 1.11
 - **Date:** 2026-12-26
-- **Scope:** controls implemented through Phase 15 (backend workflow/log
+- **Scope:** controls implemented through Phase 16 (backend workflow/log
   retrieval, redaction, storage, deterministic parsing, classification,
   historical comparison, evidence/hypotheses, Celery/Redis orchestration,
   React frontend, CSRF protection, Playwright browser E2E on an isolated
-  seeded stack, fixed-window per-IP rate limiting and append-only audit
-  events/read API). Planned controls are labelled **Planned**.
+  seeded stack, fixed-window per-IP rate limiting, append-only audit
+  events/read API, and structured logs/metrics with task correlation).
+  Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -667,10 +668,12 @@ Why this shape:
   observability/limiter bug does not take down the API. The in-process limiter
   is bounded (LRU-style eviction at 10,000 keys) and is per worker process.
 
-Middleware order (outermost → innermost): `RequestID` → `SecurityHeaders` →
-`CORS` → `RateLimit` → `CSRF` → `BodySizeLimit` → app. Abuse traffic is
-rejected before CSRF/body parsing, while 429 responses still carry request id,
-security headers and CORS headers.
+Middleware order (outermost → innermost): `RequestID` →
+`RequestObservability` → `SecurityHeaders` → `CORS` → `RateLimit` → `CSRF` →
+`BodySizeLimit` → app. Abuse traffic is rejected before CSRF/body parsing,
+while 429 responses still carry request id, security headers and CORS headers.
+Rate-limit rejections and limiter backend errors are counted in metrics
+(`cifi_rate_limit_rejections_total`, `cifi_rate_limit_backend_errors_total`).
 
 | Bucket | Matcher | Env var (default per window) |
 |---|---|---|
@@ -759,6 +762,76 @@ no cookie/state leakage), `tests/integration/test_orchestration_jobs.py`
 (worker completion system event), plus existing suites still pass with audit
 writes enabled.
 
+## 2.12 Observability: structured logs and metrics (implemented — Phase 16)
+
+**Decision:** structured, redacted logs with request/task correlation plus a
+dependency-free, bounded Prometheus text registry exposed at `GET /metrics`
+(disabled in production by default, bearer-token protected when enabled).
+
+- **Structured logging** (`app/core/logging.py`): `log_event` attaches safe
+  lower-case fields; `JsonFormatter` merges only allowlisted field names,
+  redacts sensitive key names (`token`, `secret`, `password`, `authorization`,
+  `cookie`, `credential`, `api_key`, `private_key`, `session`, ...),
+  recursively sanitises nested mappings/lists with bounded depth (3) and item
+  count (20), strips control characters, truncates values to 512 chars and
+  messages to 2048 chars, and applies the pattern-based CI-log secret
+  redaction to messages, field values and exception text. Local text output
+  also redacts secret shapes. Callers are still required not to log secrets;
+  redaction is defence in depth.
+- **Request correlation and access logs** (`RequestObservabilityMiddleware`):
+  every request gets a validated/generated `X-Request-ID` stored in a
+  `ContextVar`; one `http.request.completed` event records method, matched
+  route template (or `unmatched`), status and duration. Health probes and
+  `/metrics` scrapes are skipped. Query strings, headers, IPs, user ids and
+  tenant ids are never logged.
+- **Worker correlation** (`app/orchestration/dispatcher.py`,
+  `app/orchestration/tasks.py`, `app/orchestration/worker.py`): the dispatcher
+  propagates the current request id in Celery task `headers` (not task
+  arguments); task wrappers bind it (or fall back to the Celery task id) and
+  emit structured start/finish/retry events with safe ids, outcome enums,
+  counts and durations. Worker logging uses the same formatter.
+- **Metrics registry** (`app/core/metrics.py`): thread-safe counters, gauges
+  and histograms rendered in Prometheus text format. Domain labels are fixed
+  enums; HTTP labels are normalised method, route template (or `unmatched`)
+  and status code; each metric caps distinct series (overflow folds into
+  `other`). Tenant ids, user ids, IP addresses, raw paths, query strings,
+  tokens, request bodies and log contents are never labels. Metrics are per
+  process and reset on restart.
+- **Instrumented signals:** HTTP request count/duration/in-flight; rate-limit
+  rejections by bucket and limiter backend errors; readiness check outcomes;
+  webhook events by normalised event/outcome; investigation outcomes by
+  mode/outcome; purged log counts.
+- **`GET /metrics` access control** (`app/api/metrics.py`): `404 not_found`
+  when `METRICS_ENABLED=false`; production defaults to disabled and startup
+  validation requires `METRICS_BEARER_TOKEN` (16-256 chars, `SecretStr`,
+  hidden in repr/errors) when `METRICS_ENABLED=true`. When a token is
+  configured, requests must send `Authorization: Bearer <token>`; comparison
+  uses SHA-256 digests in constant time. Responses use `Cache-Control:
+  no-store` and never echo the token. The endpoint is not covered by the
+  `/api/v1` rate-limit buckets and must also be restricted at the ingress or
+  network layer.
+- **Not implemented / remaining limits:** no centralized log shipping or
+  retention policy, no distributed tracing spans, no error-tracking SDK (no
+  collector/credentials), no worker HTTP metrics endpoint (worker outcomes are
+  visible through correlated structured logs and the API-process metric for
+  inline runs), and audit-log retention/purge remains a gap. See
+  [ADR-0006](../adr/0006-observability.md).
+
+**Tests:** `tests/unit/test_logging.py` (JSON fields, sensitive key/secret
+redaction in messages/values/exceptions, nested sanitisation/bounds, text
+redaction, request-id validation/binding), `tests/unit/test_metrics.py`
+(Prometheus rendering, cumulative buckets, label escaping/normalisation,
+cardinality cap, helper enums), `tests/integration/test_observability_api.py`
+(disabled endpoint, bearer-token enforcement/constant-time path, production
+defaults, route-template access logs/metrics without path/query leakage,
+unmatched path label, probe/metrics exclusion, rate-limit rejection metric,
+readiness outcome metrics), `tests/unit/test_orchestration.py` (request-id
+header propagation and task context binding/fallback),
+`tests/integration/test_webhooks.py` and
+`tests/integration/test_orchestration_jobs.py` (webhook/investigation outcome
+metrics), `tests/unit/test_config.py` (metrics settings validation without
+echoing tokens).
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |
@@ -767,7 +840,9 @@ writes enabled.
 | CSP | `default-src 'none'; frame-ancestors 'none'` on API responses; docs pages excluded. Static SPA hosting CSP is **Planned** (Phase 17) |
 | HSTS | `max-age=63072000; includeSubDomains` when `ENVIRONMENT=production` |
 | CORS | Deny-by-default; explicit origin allowlist via `CORS_ALLOW_ORIGINS`; `*` rejected at startup because credentials are allowed |
-| Request IDs | `X-Request-ID` accepted only if `[A-Za-z0-9._-]{1,64}`, otherwise generated; echoed on all responses including 404/413; attached to log records via `ContextVar` |
+| Request IDs | `X-Request-ID` accepted only if `[A-Za-z0-9._-]{1,64}`, otherwise generated; echoed on all responses including 404/413; attached to log records via `ContextVar` and propagated to Celery task headers |
+| Logging | Structured JSON in production; allowlisted field names, sensitive-key redaction, recursive bounded sanitisation, control-character stripping, value/message truncation and pattern-based secret redaction; access logs use route templates and skip probes/metrics |
+| Metrics | `GET /metrics` Prometheus text; disabled by default in production, bearer token required when enabled (constant-time digest comparison), `Cache-Control: no-store`, bounded labels/cardinality, no tenant/user/IP/path/query/body/log values |
 | Body limit | `MAX_REQUEST_BODY_BYTES` (default 1 MB); checks `Content-Length` and counts chunked bytes; returns `413` envelope |
 | CSRF | Per-session HMAC `X-CSRF-Token` required on cookie-authenticated unsafe methods (`403 csrf_failed`); webhook HMAC endpoint exempt; token issued in response header with `no-store` |
 | Rate limiting | Fixed-window per-IP limits on auth/webhook/mutation/read API buckets (`429 rate_limited` + `Retry-After`/rate headers); Redis-backed with bounded in-process fallback; spoofable `X-Forwarded-For` ignored unless `RATE_LIMIT_TRUSTED_PROXY_HOPS` is configured |
@@ -799,6 +874,7 @@ writes enabled.
 | Area | Control | Phase |
 |---|---|---|
 | Audit/evidence retention | Automatic audit-log retention/purge and DB-level append-only grants; optional separate evidence TTL | Post-15 / 17 |
+| Log/metrics retention | Centralized log shipping/retention, worker HTTP metrics endpoint, distributed tracing/error-tracking SDK; restrict `/metrics` at ingress/network | 17+ |
 | Abuse quotas | Per-tenant task quotas and edge/WAF DDoS protection; trusted-proxy hops must match the deployment topology | Post-15 / 17 |
 | Frontend hosting | Static SPA serving with restrictive CSP and security headers | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
@@ -835,6 +911,15 @@ uv run pytest tests/unit/test_rate_limit.py tests/unit/test_audit.py \
   tests/integration/test_rate_limit_middleware.py \
   tests/integration/test_audit_api.py \
   tests/integration/test_orchestration_jobs.py -q
+```
+
+Phase 16 tests specifically:
+
+```bash
+cd backend
+uv run pytest tests/unit/test_logging.py tests/unit/test_metrics.py \
+  tests/integration/test_observability_api.py \
+  tests/unit/test_orchestration.py tests/unit/test_config.py -q
 ```
 
 Rate limiting uses Redis automatically when `REDIS_URL` is set in the

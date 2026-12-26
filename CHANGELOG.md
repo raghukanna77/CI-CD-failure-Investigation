@@ -304,3 +304,49 @@ versioning follows [Semantic Versioning](https://semver.org/).
   `tests/integration/test_audit_api.py`, worker audit assertion in
   `tests/integration/test_orchestration_jobs.py`, config/OpenAPI doc checks.
 - No database migration required (`audit_logs` existed since Phase 2).
+
+### Phase 16 - observability (structured logs, metrics and task correlation)
+
+- Structured logging (`app/core/logging.py`): `log_event` structured fields,
+  allowlisted field names, sensitive-key redaction, recursive bounded
+  sanitisation (depth/size), control-character stripping, value/message
+  truncation and pattern-based secret redaction for messages, fields and
+  exception text; local text output also redacts secret shapes.
+- Request observability middleware (`RequestObservabilityMiddleware`): one
+  structured `http.request.completed` access event and bounded HTTP metrics
+  per request using normalised method, matched route template (or
+  `unmatched`) and status code; health probes and `/metrics` scrapes are
+  skipped; query strings, headers, IPs, user ids and tenant ids are never
+  logged or labelled.
+- Dependency-free, thread-safe, bounded Prometheus text registry
+  (`app/core/metrics.py`) with counters, gauges and histograms; fixed label
+  enums and per-metric series caps (overflow folds into `other`).
+- `GET /metrics` endpoint (`app/api/metrics.py`): enabled in development/test
+  by default; disabled in production unless `METRICS_ENABLED=true` and
+  `METRICS_BEARER_TOKEN` (16-256 chars, `SecretStr`, validated without
+  echoing) are configured; bearer token compared as SHA-256 digests in
+  constant time; `Cache-Control: no-store`.
+- Instrumentation for HTTP requests (count/duration/in-flight), rate-limit
+  rejections and limiter backend errors, readiness outcomes, webhook outcomes
+  (normalised event/outcome), investigation outcomes (inline/worker) and
+  purged log counts.
+- Celery correlation: dispatcher propagates the request id in task `headers`;
+  task wrappers bind it (falling back to the Celery task id) and emit
+  structured start/finish/retry events with safe ids, outcome enums, counts
+  and durations; worker logging uses the same formatter.
+- Configuration: `METRICS_ENABLED`, `METRICS_BEARER_TOKEN` documented in
+  `.env.example`; production validation rejects enabling metrics without a
+  token and invalid token formats.
+- API reference/OpenAPI snapshot updated (30 paths) with `/metrics` and
+  observability notes.
+- Docs: ADR-0006 (observability decision/alternatives), architecture overview
+  logging/metrics/worker correlation, threat model v1.12 (T08/T12 updates, new
+  T24 metrics/log telemetry exposure, remaining gaps) and security
+  architecture v1.11 (new observability section, middleware order, tests,
+  gaps).
+- Tests added: `tests/unit/test_logging.py`, `tests/unit/test_metrics.py`,
+  `tests/integration/test_observability_api.py`, additions to
+  `tests/unit/test_config.py`, `tests/unit/test_orchestration.py`,
+  `tests/integration/test_webhooks.py` and
+  `tests/integration/test_orchestration_jobs.py`.
+- No database migration required.

@@ -19,6 +19,7 @@ from fastapi import FastAPI
 
 from app.api.errors import register_exception_handlers
 from app.api.health import router as health_router
+from app.api.metrics import router as metrics_router
 from app.api.middleware import register_middleware
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
@@ -56,6 +57,13 @@ details never echo submitted values. Request bodies are capped by
 `MAX_REQUEST_BODY_BYTES`. Full endpoint reference, role matrix, examples and
 error codes live in `docs/api/README.md`; the generated schema is available at
 `/openapi.json` when docs are enabled.
+
+## Observability
+
+Every response carries `X-Request-ID`; API logs are structured JSON in
+production with bounded/redacted fields. `GET /metrics` exposes per-process
+Prometheus metrics; it is disabled by default in production and requires
+`Authorization: Bearer <METRICS_BEARER_TOKEN>` when configured.
 """
 
 OPENAPI_TAGS = [
@@ -107,10 +115,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.db_engine = engine
     app.state.session_factory = create_session_factory(engine)
     logger.info(
-        "Started %s v%s (environment=%s)",
+        "Started %s v%s (environment=%s, metrics_enabled=%s)",
         settings.app_name,
         settings.app_version,
         settings.environment,
+        settings.metrics_enabled_resolved,
     )
     try:
         yield
@@ -147,6 +156,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_middleware(app, settings=settings, rate_limiter=app.state.rate_limiter)
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(metrics_router)
     app.include_router(api_router, prefix=settings.api_v1_prefix)
     return app
 

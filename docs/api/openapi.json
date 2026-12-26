@@ -2182,7 +2182,7 @@
     }
   },
   "info": {
-    "description": "\nBackend API for **CI Failure Investigator**, a platform that diagnoses failed\nGitHub Actions runs with traceable, deterministic evidence instead of guesswork.\n\n## Authentication and sessions\n\nBrowsers sign in with a GitHub OAuth App. The callback creates a server-side\nsession and sets an `HttpOnly`, `SameSite=Lax` session cookie (`cifi_session`),\nwhich is `Secure` in production. Browser clients never receive GitHub tokens.\n\n## CSRF for cookie-authenticated mutations\n\nAfter sign-in, browsers call `GET /api/v1/auth/csrf` and echo the returned\n`X-CSRF-Token` header on every `POST`, `PUT`, `PATCH` and `DELETE` request.\nThe token is a per-session HMAC kept in memory by the frontend. Missing or\nmismatched tokens return `403` with error code `csrf_failed`. The GitHub\nwebhook endpoint is exempt because it authenticates with HMAC-SHA256 over the\nraw request body.\n\n## Errors and limits\n\nEvery error uses the envelope\n`{\"error\": {\"code\": \"...\", \"message\": \"...\", \"details\": [...]}}`; validation\ndetails never echo submitted values. Request bodies are capped by\n`MAX_REQUEST_BODY_BYTES`. Full endpoint reference, role matrix, examples and\nerror codes live in `docs/api/README.md`; the generated schema is available at\n`/openapi.json` when docs are enabled.\n",
+    "description": "\nBackend API for **CI Failure Investigator**, a platform that diagnoses failed\nGitHub Actions runs with traceable, deterministic evidence instead of guesswork.\n\n## Authentication and sessions\n\nBrowsers sign in with a GitHub OAuth App. The callback creates a server-side\nsession and sets an `HttpOnly`, `SameSite=Lax` session cookie (`cifi_session`),\nwhich is `Secure` in production. Browser clients never receive GitHub tokens.\n\n## CSRF for cookie-authenticated mutations\n\nAfter sign-in, browsers call `GET /api/v1/auth/csrf` and echo the returned\n`X-CSRF-Token` header on every `POST`, `PUT`, `PATCH` and `DELETE` request.\nThe token is a per-session HMAC kept in memory by the frontend. Missing or\nmismatched tokens return `403` with error code `csrf_failed`. The GitHub\nwebhook endpoint is exempt because it authenticates with HMAC-SHA256 over the\nraw request body.\n\n## Errors and limits\n\nEvery error uses the envelope\n`{\"error\": {\"code\": \"...\", \"message\": \"...\", \"details\": [...]}}`; validation\ndetails never echo submitted values. Request bodies are capped by\n`MAX_REQUEST_BODY_BYTES`. Full endpoint reference, role matrix, examples and\nerror codes live in `docs/api/README.md`; the generated schema is available at\n`/openapi.json` when docs are enabled.\n\n## Observability\n\nEvery response carries `X-Request-ID`; API logs are structured JSON in\nproduction with bounded/redacted fields. `GET /metrics` exposes per-process\nPrometheus metrics; it is disabled by default in production and requires\n`Authorization: Bearer <METRICS_BEARER_TOKEN>` when configured.\n",
     "title": "CI Failure Investigator",
     "version": "0.1.0"
   },
@@ -3725,6 +3725,49 @@
           }
         },
         "summary": "Readiness probe (includes database connectivity)",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "description": "Exposes per-process operational metrics in Prometheus text exposition format. Disabled in production unless explicitly configured with a bearer token; never exposes tenant ids, request bodies, logs or secrets.",
+        "operationId": "metrics_metrics_get",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "example": "# HELP cifi_http_requests_total Total HTTP requests...\n",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Prometheus text exposition"
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Metrics endpoint disabled"
+          }
+        },
+        "summary": "Prometheus metrics",
         "tags": [
           "health"
         ]

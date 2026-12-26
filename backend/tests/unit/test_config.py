@@ -278,3 +278,61 @@ def test_production_requires_rate_limiting_enabled() -> None:
 def test_rate_limit_key_prefix_is_validated(prefix: str) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, database_url=VALID_URL, rate_limit_key_prefix=prefix)
+
+
+# --- observability settings -------------------------------------------------
+
+
+def test_metrics_default_by_environment_and_production_requires_token_to_enable() -> None:
+    assert Settings(_env_file=None, database_url=VALID_URL).metrics_enabled_resolved is True
+    assert (
+        Settings(
+            _env_file=None, environment="test", database_url=VALID_URL
+        ).metrics_enabled_resolved
+        is True
+    )
+    production = Settings(
+        _env_file=None,
+        environment="production",
+        database_url=VALID_URL,
+        secret_key="x" * 32,
+        orchestration_backend="celery",
+        redis_url="redis://localhost:6379/0",
+    )
+    assert production.metrics_enabled_resolved is False
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            database_url=VALID_URL,
+            secret_key="x" * 32,
+            orchestration_backend="celery",
+            redis_url="redis://localhost:6379/0",
+            metrics_enabled=True,
+        )
+
+    enabled = Settings(
+        _env_file=None,
+        environment="production",
+        database_url=VALID_URL,
+        secret_key="x" * 32,
+        orchestration_backend="celery",
+        redis_url="redis://localhost:6379/0",
+        metrics_enabled=True,
+        metrics_bearer_token="metrics-token-1234567890",
+    )
+    assert enabled.metrics_enabled_resolved is True
+    assert enabled.metrics_bearer_token_value == "metrics-token-1234567890"
+    assert "metrics-token-1234567890" not in repr(enabled)
+    assert "metrics-token-1234567890" not in str(enabled)
+
+
+@pytest.mark.parametrize(
+    "token", ["short", "has space with enough length", "token\ninjected-1234567", "a" * 257]
+)
+def test_metrics_bearer_token_is_validated_without_echoing_value(token: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=None, database_url=VALID_URL, metrics_bearer_token=token)
+
+    assert token not in str(exc_info.value)

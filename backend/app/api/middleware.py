@@ -6,26 +6,41 @@ issues of the wrapper class and adds negligible overhead per request.
 
 Ordering (outermost first, see ``register_middleware``):
 1. ``RequestIDMiddleware`` - every response, including errors, carries an id.
-2. ``SecurityHeadersMiddleware`` - attach headers to every response.
-3. CORS - allowed origins receive CORS headers on all responses including 429.
-4. ``RateLimitMiddleware`` - abuse limits on auth/webhook/mutating endpoints.
-5. ``CSRFMiddleware`` - reject cookie-authenticated unsafe requests without a
+2. ``RequestObservabilityMiddleware`` - structured access logs and bounded
+   Prometheus HTTP metrics (health/metrics probes excluded from log noise).
+3. ``SecurityHeadersMiddleware`` - attach headers to every response.
+4. CORS - allowed origins receive CORS headers on all responses including 429.
+5. ``RateLimitMiddleware`` - abuse limits on auth/webhook/mutating endpoints.
+6. ``CSRFMiddleware`` - reject cookie-authenticated unsafe requests without a
    valid per-session CSRF header.
-6. ``BodySizeLimitMiddleware`` - reject oversized payloads before parsing.
+7. ``BodySizeLimitMiddleware`` - reject oversized payloads before parsing.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import re
-import uuid
+import time
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import Settings
-from app.core.request_context import request_id_var
+from app.core.logging import log_event
+from app.core.metrics import (
+    dec_http_in_flight,
+    inc_http_in_flight,
+    normalise_http_method,
+    normalise_http_route,
+    observe_http_request,
+    record_rate_limit_backend_error,
+    record_rate_limit_rejection,
+)
+from app.core.request_context import (
+    new_request_id,
+    normalise_request_id,
+    request_id_var,
+)
 from app.security.client_ip import resolve_client_ip_from_scope
 from app.security.csrf import csrf_tokens_match, derive_csrf_token
 from app.security.rate_limit import (
@@ -35,8 +50,6 @@ from app.security.rate_limit import (
 )
 
 logger = logging.getLogger(__name__)
-
-_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 async def _send_json_error(
@@ -83,9 +96,7 @@ class RequestIDMiddleware:
             return
 
         incoming = Headers(scope=scope).get("x-request-id")
-        request_id = (
-            incoming if incoming and _REQUEST_ID_PATTERN.fullmatch(incoming) else uuid.uuid4().hex
-        )
+        request_id = normalise_request_id(incoming) or new_request_id()
         token = request_id_var.set(request_id)
 
         async def send_with_request_id(message: Message) -> None:
@@ -159,6 +170,72 @@ class BodySizeLimitMiddleware:
 
 class _BodyTooLarge(Exception):
     pass
+
+
+class RequestObservabilityMiddleware:
+    """Emit one structured access log and bounded HTTP metrics per request.
+
+    Health/readiness probes and the metrics scrape endpoint are skipped so they
+    do not drown operational logs or inflate request counters. Labels use the
+    matched route template (never raw ids/paths), a normalised method and the
+    status code; no query strings, headers, IPs or user ids are logged.
+    """
+
+    _SKIP_PATHS = frozenset({"/health", "/health/ready", "/metrics"})
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("path", "") in self._SKIP_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        method = normalise_http_method(scope.get("method", "GET"))
+        status_code: int | None = None
+        started = time.perf_counter()
+        inc_http_in_flight()
+
+        async def capture_status(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+            await send(message)
+
+        try:
+            await self.app(scope, receive, capture_status)
+        except Exception:
+            if status_code is None:
+                status_code = 500
+            raise
+        finally:
+            duration_seconds = max(0.0, time.perf_counter() - started)
+            final_status = status_code if status_code is not None else 500
+            route = self._route_label(scope)
+            dec_http_in_flight()
+            observe_http_request(
+                method=method,
+                route=route,
+                status=final_status,
+                duration_seconds=duration_seconds,
+            )
+            log_event(
+                logger,
+                logging.INFO,
+                "http.request.completed",
+                method=method,
+                route=route,
+                status=final_status,
+                duration_ms=round(duration_seconds * 1000, 2),
+            )
+
+    @staticmethod
+    def _route_label(scope: Scope) -> str:
+        route = scope.get("route")
+        route_path = getattr(route, "path", None)
+        if isinstance(route_path, str) and route_path:
+            return normalise_http_route(route_path)
+        return "unmatched"
 
 
 class SecurityHeadersMiddleware:
@@ -315,6 +392,7 @@ class RateLimitMiddleware:
                 window_seconds=self.settings.rate_limit_window_seconds,
             )
         except Exception as exc:  # defence in depth: limiter failure is not an outage
+            record_rate_limit_backend_error("middleware")
             logger.warning(
                 "Rate limiter raised unexpectedly; allowing request (%s)",
                 type(exc).__name__,
@@ -322,7 +400,12 @@ class RateLimitMiddleware:
             await self.app(scope, receive, send)
             return
         if not decision.allowed:
-            logger.info("Rate limit exceeded (bucket=%s)", rule.bucket)
+            record_rate_limit_rejection(rule.bucket)
+            logger.info(
+                "Rate limit exceeded (bucket=%s)",
+                rule.bucket,
+                extra={"event": "rate_limit.rejected", "bucket": rule.bucket},
+            )
             await _send_json_error(
                 send,
                 429,
@@ -357,8 +440,8 @@ def register_middleware(
     """Register middleware in a deterministic order.
 
     Starlette wraps in reverse order of registration, so the last added is the
-    outermost layer: RequestID -> SecurityHeaders -> CORS -> RateLimit -> CSRF
-    -> BodySizeLimit -> app.
+    outermost layer: RequestID -> RequestObservability -> SecurityHeaders ->
+    CORS -> RateLimit -> CSRF -> BodySizeLimit -> app.
     Security headers, request id and CORS therefore also cover 429/413
     responses, and rate limiting runs before CSRF and body parsing so abusive
     traffic is rejected cheaply.
@@ -398,4 +481,5 @@ def register_middleware(
             max_age=600,
         )
     app.add_middleware(SecurityHeadersMiddleware, hsts=settings.hsts_enabled)
+    app.add_middleware(RequestObservabilityMiddleware)
     app.add_middleware(RequestIDMiddleware)

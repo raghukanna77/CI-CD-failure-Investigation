@@ -9,6 +9,7 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
 from app.db.session import create_session_factory
 from app.storage.logs import LogStorage, build_log_storage
 
@@ -45,6 +46,10 @@ def build_worker_context(settings: Settings | None = None) -> WorkerContext:
     every task does not open fresh pools. Tests inject their own context.
     """
     resolved = settings or get_settings()
+    # Celery configures its own loggers; install the matching application
+    # handler so ``app.*`` logs are structured JSON in production and include
+    # the propagated request id. Idempotent in tests.
+    configure_logging(resolved.log_level, json_output=resolved.is_production)
     engine = _cached_engine(
         resolved.sqlalchemy_url,
         resolved.db_pool_size,

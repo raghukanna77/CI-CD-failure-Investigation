@@ -81,6 +81,13 @@ class Settings(BaseSettings):
     rate_limit_trusted_proxy_hops: int = Field(default=0, ge=0, le=10)
     rate_limit_key_prefix: str = "cifi:ratelimit"
 
+    # Observability. Metrics are enabled in development/test by default and
+    # disabled in production unless explicitly enabled with a bearer token.
+    # ``None`` means "use the environment default" (see
+    # ``metrics_enabled_resolved``).
+    metrics_enabled: bool | None = None
+    metrics_bearer_token: SecretStr | None = None
+
     # Authentication (GitHub OAuth). Secrets are optional so local tests and
     # health-only deployments work; endpoints report 503 when unconfigured.
     github_oauth_client_id: str | None = None
@@ -155,6 +162,19 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def metrics_enabled_resolved(self) -> bool:
+        if self.metrics_enabled is not None:
+            return self.metrics_enabled
+        return not self.is_production
+
+    @property
+    def metrics_bearer_token_value(self) -> str | None:
+        if self.metrics_bearer_token is None:
+            return None
+        value = self.metrics_bearer_token.get_secret_value().strip()
+        return value or None
 
     @property
     def docs_enabled_resolved(self) -> bool:
@@ -343,6 +363,18 @@ class Settings(BaseSettings):
             raise ValueError("RATE_LIMIT_KEY_PREFIX must match [a-z0-9][a-z0-9:_-]{0,63}")
         if self.is_production and not self.rate_limit_enabled:
             raise ValueError("RATE_LIMIT_ENABLED must be true when ENVIRONMENT=production")
+        metrics_token = self.metrics_bearer_token_value
+        if metrics_token is not None and not re.fullmatch(
+            r"[A-Za-z0-9._~+/=-]{16,256}", metrics_token
+        ):
+            raise ValueError(
+                "METRICS_BEARER_TOKEN must be 16-256 characters of "
+                "[A-Za-z0-9._~+/=-] (value hidden)"
+            )
+        if self.is_production and self.metrics_enabled is True and metrics_token is None:
+            raise ValueError(
+                "METRICS_BEARER_TOKEN is required when METRICS_ENABLED=true in production"
+            )
         return self
 
 
