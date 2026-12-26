@@ -1717,16 +1717,30 @@ workflow / security / containers:
   production Compose smoke (updated images, fake temp env, torn down -v):
     config/build/up OK; /health/ready 200 through nginx; / 200 with CSP/security
     headers; /metrics via frontend 404; frontend uid 101, nginx 1.30.9
+
+GitHub Actions (observed via public API 2026-12-26):
+  run 51952583196 (67f7860, first push):
+    Workflow lint / Backend checks / Frontend checks / Container build and scan /
+    Playwright E2E: success; Security scans: failure (Gitleaks caught duplicated
+    fake fixture literal in new test_ci_config.py)
+  follow-up commit d35d5e9 removed the literal and scoped the historical
+  allowlist; run 51952749110 (d35d5e9) completed success with all six jobs
+  successful:
+    Workflow lint, Backend checks, Frontend checks, Security scans,
+    Container build and scan, Playwright E2E
+  Dependabot: update workflow active; opened 13 PRs (not merged)
+  Branch protection API: requires authentication; still **Planned**
 ```
 
 ### Not done in Phase 18 (tracked, not claimed)
 
-- Remote GitHub Actions run results and branch protection could not be
-  verified before the first push from local tooling; see the verification
-  record in `docs/ci-cd/README.md` for the observed run status after push.
-  Branch protection, required checks enforcement, dependency-review action,
+- Branch protection, required checks enforcement, dependency-review action,
   CodeQL/code-scanning SARIF upload and secret scanning/push protection are
-  **Planned** (require repository admin settings).
+  **Planned** (require repository admin settings; unauthenticated API returned
+  `401 Requires authentication`). Remote CI itself was observed successful on
+  `d35d5e9` (run 51952749110) after the first run caught a duplicated fake
+  fixture literal in the new CI config test; Dependabot opened 13 PRs, none
+  merged.
 - No registry push, image signing/attestation, digest pinning of base/service
   images or automated deployment workflow (continuous deployment **Planned**).
 - No public deployment/TLS proxy; production Compose remains verified on

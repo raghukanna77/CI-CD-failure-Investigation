@@ -965,6 +965,14 @@ credential persistence disabled, required jobs/triggers, pinned scanner
 digests, fail-closed scan flags, gitleaks allowlist narrowness, Dependabot
 coverage and documented **Planned** branch protection/CD).
 
+**Verified (2026-12-26):** local actionlint/Gitleaks/Semgrep/Bandit/pip-audit/
+npm audit/Trivy/SBOM and Compose smoke; remote GitHub Actions run
+`51952749110` on `d35d5e9` completed with all six jobs successful after the
+first run (`51952583196`) caught a duplicated fake fixture literal in
+`test_ci_config.py` (removed and narrowly allowlisted historically in the
+follow-up). Dependabot opened 13 update PRs (none auto-merged); branch
+protection was not readable without authentication and remains **Planned**.
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |

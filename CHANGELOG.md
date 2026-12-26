@@ -434,6 +434,11 @@ versioning follows [Semantic Versioning](https://semver.org/).
   unpins nginx from the APK world file and applies Alpine upgrades at build
   time (nginx 1.30.9), keeping `USER 101`. Trivy reports 0 fixable
   HIGH/CRITICAL findings for both images.
+- Remote verification: first GitHub Actions run (51952583196) passed five jobs
+  and failed Gitleaks on a duplicated fake fixture literal in
+  `test_ci_config.py`; follow-up commit `d35d5e9` fixed it and run 51952749110
+  completed with all six jobs successful. Dependabot opened 13 update PRs
+  (none merged); branch protection remains **Planned**.
 - Documentation: `docs/ci-cd/README.md` (jobs/required checks, pinned
   versions/digests, supply-chain posture, Dependabot, branch protection and
   continuous deployment explicitly **Planned**, local reproduction, verified

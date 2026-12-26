@@ -707,8 +707,10 @@ Planned / Accepted.
   protection/required checks, dependency-review action, CodeQL/secret scanning
   and push protection are **Planned** (require repository settings/admin);
   base/service images are not digest-pinned; no image signing/attestation or
-  registry publishing; CI runs were not observable from local tooling until
-  after push (recorded in `docs/ci-cd/README.md`).
+  registry publishing. Remote CI was observed: the first push run caught a
+  duplicated fake fixture literal in the new CI-config test (Gitleaks job
+  failed; fixed in follow-up `d35d5e9`), and the follow-up run completed with
+  all six jobs successful (see `docs/ci-cd/README.md`).
 
 ### T18 — Over-privileged containers (Elevation of privilege) — Medium
 

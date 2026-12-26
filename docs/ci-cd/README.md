@@ -233,7 +233,33 @@ Local verification actually run for this phase:
 - Full backend/frontend/E2E test results are recorded in
   `DEVELOPMENT_PROGRESS.md` Phase 18.
 
-Remote GitHub Actions execution and branch protection are **not yet verified**
-from local tooling; the first push triggers the workflow. Check the repository
-Actions tab or `gh run list` (if available) to confirm all six jobs pass before
-relying on the required checks above.
+### Remote GitHub Actions runs (observed 2026-12-26)
+
+The first push of the workflow (`67f7860`, run
+[51952583196](https://github.com/raghukanna77/CI-CD-failure-Investigation/actions/runs/51952583196))
+completed with five of six jobs successful (`Workflow lint`, `Backend checks`,
+`Frontend checks`, `Container build and scan`, `Playwright E2E`) and
+`Security scans` failing in Gitleaks: the newly added
+`backend/tests/unit/test_ci_config.py` duplicated one fake fixture literal
+already used in the redaction tests. The literal was removed and the narrow
+line-scoped historical allowlist was extended in follow-up commit `d35d5e9`.
+
+The follow-up push run
+[51952749110](https://github.com/raghukanna77/CI-CD-failure-Investigation/actions/runs/51952749110)
+for `d35d5e9` completed with conclusion **success**; all six jobs succeeded:
+
+| Job | Conclusion |
+|---|---|
+| `Workflow lint` | success |
+| `Backend checks` | success |
+| `Frontend checks` | success |
+| `Security scans` | success |
+| `Container build and scan` | success |
+| `Playwright E2E` | success |
+
+Dependabot activated immediately after the config landed: its update workflow
+is active and it opened 13 update PRs (major/cross-major updates individually
+plus a grouped backend minor/patch PR); none were auto-merged. Unauthenticated
+tooling cannot read branch protection (`401 Requires authentication`), so
+branch protection/required-check enforcement remains **Planned**, as documented
+above.
