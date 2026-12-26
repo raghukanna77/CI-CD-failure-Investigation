@@ -66,6 +66,21 @@ class Settings(BaseSettings):
     cors_allow_origins: list[str] = Field(default_factory=list)
     max_request_body_bytes: int = Field(default=1_000_000, ge=1024, le=50_000_000)
 
+    # Rate limiting. In production Redis (already required for Celery) backs
+    # shared atomic counters; without REDIS_URL a bounded in-process limiter is
+    # used for local/test runs. Keys are HMAC/SHA-256 digests of the bucket and
+    # client identity, never raw tokens or IP addresses.
+    rate_limit_enabled: bool = True
+    rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    rate_limit_auth_requests: int = Field(default=30, ge=1, le=1_000_000)
+    rate_limit_mutation_requests: int = Field(default=120, ge=1, le=1_000_000)
+    rate_limit_read_requests: int = Field(default=600, ge=1, le=1_000_000)
+    rate_limit_webhook_requests: int = Field(default=120, ge=1, le=1_000_000)
+    # Number of reverse proxies trusted to append ``X-Forwarded-For``. 0 means
+    # the header is ignored and the socket peer address is used.
+    rate_limit_trusted_proxy_hops: int = Field(default=0, ge=0, le=10)
+    rate_limit_key_prefix: str = "cifi:ratelimit"
+
     # Authentication (GitHub OAuth). Secrets are optional so local tests and
     # health-only deployments work; endpoints report 503 when unconfigured.
     github_oauth_client_id: str | None = None
@@ -324,6 +339,10 @@ class Settings(BaseSettings):
                 "REDIS_URL is required when ORCHESTRATION_BACKEND=celery "
                 "(unless CELERY_TASK_ALWAYS_EAGER is enabled for tests)"
             )
+        if not re.fullmatch(r"[a-z0-9][a-z0-9:_-]{0,63}", self.rate_limit_key_prefix):
+            raise ValueError("RATE_LIMIT_KEY_PREFIX must match [a-z0-9][a-z0-9:_-]{0,63}")
+        if self.is_production and not self.rate_limit_enabled:
+            raise ValueError("RATE_LIMIT_ENABLED must be true when ENVIRONMENT=production")
         return self
 
 

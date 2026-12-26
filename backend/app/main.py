@@ -25,6 +25,7 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.session import create_db_engine, create_session_factory
 from app.orchestration.dispatcher import build_task_dispatcher
+from app.security.rate_limit import build_rate_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +115,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await app.state.rate_limiter.aclose()
         engine.dispose()
         logger.info("Database engine disposed; shutdown complete")
 
@@ -140,19 +142,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.task_dispatcher = build_task_dispatcher(settings)
+    app.state.rate_limiter = build_rate_limiter(settings)
 
-    register_middleware(
-        app,
-        max_body_bytes=settings.max_request_body_bytes,
-        hsts=settings.hsts_enabled,
-        cors_origins=settings.cors_allow_origins,
-        session_cookie_name=settings.session_cookie_name,
-        csrf_secret_key=(
-            settings.secret_key.get_secret_value()
-            if settings.secret_key and settings.secret_key.get_secret_value()
-            else None
-        ),
-    )
+    register_middleware(app, settings=settings, rate_limiter=app.state.rate_limiter)
     register_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(api_router, prefix=settings.api_v1_prefix)

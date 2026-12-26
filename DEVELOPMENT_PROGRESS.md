@@ -1207,12 +1207,128 @@ frontend:
 - Rate limiting (Phase 15), observability (Phase 16), deployment (Phase 17)
   and CI (Phase 18) remain.
 
+## Phase 15 - security hardening: rate limiting and audit logging (complete)
+
+### Why / what / how
+
+- **Rate limiting** (`app/security/rate_limit.py`, `RateLimitMiddleware` in
+  `app/api/middleware.py`): fixed-window counters keyed by `bucket + resolved
+  client IP`, using a single atomic Redis Lua script (`INCR` + `PEXPIRE` +
+  `PTTL`) when `REDIS_URL` is set so limits are shared across API processes;
+  without Redis (local/test) a bounded in-process limiter is used, and a
+  backend error logs a throttled warning and falls back in-process so a limiter
+  outage does not take down the API. All buckets use IP identity on purpose:
+  session-cookie-derived keys would let an attacker rotate arbitrary cookie
+  values to mint unlimited fresh buckets and grow Redis; NAT sharing is the
+  documented trade-off.
+- **Proxy trust** (`app/security/client_ip.py`): `X-Forwarded-For` is
+  spoofable, so it is ignored unless `RATE_LIMIT_TRUSTED_PROXY_HOPS=N` is set
+  to the exact number of trusted proxies; the client address is the Nth entry
+  from the right, only valid IPs are accepted, otherwise the socket peer is
+  used. The same resolver feeds audit IP attribution.
+- **Bounded keys/headers**: limiter keys are HMAC-SHA256 (plain SHA-256 if no
+  `SECRET_KEY`) of the bucket and IP under `RATE_LIMIT_KEY_PREFIX`; raw IPs and
+  tokens never become Redis keys or log fields. Rejections return the standard
+  `429 rate_limited` envelope with `Retry-After`, `X-RateLimit-Limit` and
+  `X-RateLimit-Remaining: 0`; middleware order
+  `RequestID -> SecurityHeaders -> CORS -> RateLimit -> CSRF -> BodySizeLimit`
+  preserves request id/security/CORS headers and rejects abuse before CSRF or
+  body parsing. Buckets: auth (/auth/*), webhook (POST /webhooks/github),
+  mutation (unsafe /api/v1) and read (GET/HEAD/OPTIONS /api/v1). Production
+  validation rejects `RATE_LIMIT_ENABLED=false` and invalid key prefixes.
+- **Audit log** (`app/services/audit.py`, existing `audit_logs` table,
+  `app/repositories/audit.py`, `app/schemas/audit.py`): append-only rows staged
+  in the caller's SQLAlchemy session so they commit atomically with the state
+  change. Contexts are explicitly identifiers/enums/booleans, recursively
+  sanitised, depth/size bounded (4 KB cap, overflow becomes
+  `{"truncated": true}`), resource id capped at 64 chars, IP at 45, User-Agent
+  at 512 with control characters stripped. Events: `auth.login`/`auth.logout`
+  (organisation-less), member role update/removal (no-op role update writes
+  nothing), repository monitoring update, GitHub installation flow start/link/
+  sync/unlink, workflow run sync/log fetch/read/analysis, and investigation
+  inline classification/queue/report read/completed/failed/requeued (worker and
+  recovery transitions are system events with a null actor).
+- **Audit read API**: `GET /api/v1/organizations/{organization_id}/audit-logs`
+  requires admin+ via `AdminAccess`, is newest-first with `limit` 1-100
+  (default 50), returns actor login/IP/User-Agent/context/timestamp, never
+  exposes secret-shaped fields, and hides organisation-less auth events.
+  Viewer/developer get `403`, non-members/cross-tenant admins get `404`.
+- **Security review outcomes** (Phase 15): audit contexts carry no raw logs,
+  tokens or cookies and OpenAPI contract tests still pass; evidence excerpts
+  already bounded (<=500 chars), control-stripped, derived only from redacted
+  stored logs, and retention follows the report/run lifecycle (no separate TTL
+  yet); log retention/purge already runs on Celery Beat; headers on 429/CORS
+  verified; remaining abuse/retention gaps are recorded below and in the
+  threat model rather than claimed as implemented.
+
+### Implemented files
+
+- `backend/app/security/rate_limit.py`, `backend/app/security/client_ip.py`.
+- `backend/app/services/audit.py`, `backend/app/repositories/audit.py`,
+  `backend/app/schemas/audit.py`.
+- Updates to `app/core/config.py`, `app/main.py`, `app/api/middleware.py`,
+  auth/organization/repository/github_app/workflows/investigations/webhooks
+  routes/services and `app/services/investigation_jobs.py`.
+- Tests: `tests/unit/test_rate_limit.py`, `tests/unit/test_audit.py`,
+  `tests/integration/test_rate_limit_middleware.py`,
+  `tests/integration/test_audit_api.py`, additions to
+  `tests/unit/test_config.py`, `tests/unit/test_openapi_docs.py` and
+  `tests/integration/test_orchestration_jobs.py`.
+- Docs/config: `.env.example` rate-limit settings, `docs/api/README.md`,
+  regenerated `docs/api/openapi.json` (29 paths), threat model v1.11, security
+  architecture v1.10, README/CHANGELOG.
+
+### Verification (actually run)
+
+```text
+backend (with .env sourced and TEST_DATABASE_URL -> cifi_test):
+  uv run ruff format --check app tests scripts   137 files already formatted
+  uv run ruff check app tests scripts            All checks passed!
+  uv run mypy app                                Success: no issues found in 92 source files
+  uv run pytest -o addopts="" -q                 508 passed, 1 warning in 32.11s
+                                                 (known Starlette httpx deprecation warning)
+  uv run alembic check                           No new upgrade operations detected.
+  uv run --with pip-audit pip-audit              No known vulnerabilities found
+  uvx bandit -q -r app                           clean
+
+real local Redis Lua limiter smoke check (unique test key, deleted afterwards):
+  first:  RateLimitDecision(allowed=True, limit=2, remaining=1, retry_after=5)
+  second: RateLimitDecision(allowed=True, limit=2, remaining=0, retry_after=5)
+  third:  RateLimitDecision(allowed=False, limit=2, remaining=0, retry_after=5)
+
+frontend:
+  npm run typecheck                              clean (app + E2E tsconfig)
+  npm run lint                                   clean
+  npm test                                       3 files, 12 tests passed in 1.10s
+  npm run build                                  succeeded (45 modules; JS 307.36 kB, CSS 14.85 kB)
+  npm audit --audit-level=high                   found 0 vulnerabilities
+  npm run test:e2e                               4 passed (6.6s)
+    ✓ unauthenticated visitors are sent to the GitHub login entry point
+    ✓ developer monitors, reads a run report and hostile log text stays text
+    ✓ developer queues an investigation completed by a real Celery worker
+    ✓ viewer sees read-only controls, can read a report and can sign out
+```
+
+### Not done in Phase 15 (tracked)
+
+- No edge/WAF DDoS protection and no per-tenant task quota; rate limits are
+  per-IP (NAT clients share budgets), in-process fallback is per worker
+  process, and API/webhook ingestion still performs bounded synchronous DB
+  work.
+- No automated audit-log retention/purge and no DB-level append-only
+  grant/trigger yet; audit rows (IP/User-Agent/bounded context) are append-only
+  by application behaviour only and are visible to organisation admins/owners.
+- No separate TTL for persisted evidence excerpts (retention follows the
+  report/run lifecycle); redaction remains pattern-based.
+- Live GitHub OAuth/App/webhook -> worker E2E and observability (Phase 16),
+  deployment (Phase 17), CI/CD (Phase 18) remain.
+
 ## Security integration
 
 ### Threat model
 
 `docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register
-(v1.10, through Phase 14).
+(v1.11, through Phase 15).
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T06
 (backend ANSI/control stripping, bounded evidence, React text rendering and
@@ -1228,13 +1344,18 @@ cookie-authenticated mutations; frontend memory-only token), T22 (installation
 hijacking), T23 (broker/task-input hardening: JSON-only broker, no result
 backend, loopback password-protected Redis, durable job row required before a
 worker task can act, no secrets/exception details in job errors);
-T07 partial (investigation jobs/reports/engine version/evidence/hypotheses
-exist; no audit events/actor attribution); T14 mitigated by design (no archive
-extraction; local storage path guards); T15 partial (body caps + webhook HMAC +
-post-commit queue handoff; rate limiting planned Phase 15); T18 planned (Phase
-17); T19 partial (deterministic parser/classifier/comparison/evidence/
-hypotheses treat log text as data; hypothesis descriptions never echo
-excerpts; LLM adapter not built).
+T07 implemented (append-only `audit_logs` rows committed atomically for auth,
+membership, repository monitoring, GitHub installation, workflow/log and
+investigation transitions; worker/recovery events have system actor; admin-only
+tenant-scoped audit read endpoint; no update/delete route; audit retention and
+DB-level grants remain gaps), T14 mitigated by design (no archive extraction;
+local storage path guards), T15 implemented with residual gaps (per-IP
+fixed-window Redis-backed rate limits on auth/webhook/mutation/read buckets
+with bounded in-process fallback + body caps + webhook HMAC + post-commit queue
+handoff; no edge/WAF or per-tenant quotas), T18 planned (Phase 17), T19
+partial (deterministic parser/classifier/comparison/evidence/hypotheses treat
+log text as data; hypothesis descriptions never echo excerpts; LLM adapter not
+built).
 
 ### Baseline scans
 
@@ -1274,18 +1395,18 @@ found 0 vulnerabilities
 | No backend `Dockerfile` | App runs from uv locally | Phase 17 |
 | No CI workflow | Workflows arrive with Docker/CI phase | Phase 18 |
 | No `import-linter` boundary enforcement | Modules still small | Phase 12+ |
-| No rate limiting | Not publicly exposed; Redis-backed limits deferred | Phase 15 |
-| Webhook metadata ingestion is synchronous | Investigation execution is handed off to the queue after commit; burst handling/rate limiting pending | Phase 15/17 |
+| Rate limits are per-IP; no edge/WAF or per-tenant task quota | Auth/webhook/mutation/read buckets are covered by Redis-backed per-IP limits with in-process fallback; NAT clients share budgets and authenticated members can still enqueue bounded work up to the request rate | Phase 17 deployment / post-15 |
+| Audit logs have no automated retention/purge or DB-level append-only grant | Rows are insert-only by application behaviour, tenant-scoped for admin reads, and bounded/sanitised; a compromised runtime DB role could still edit rows until least-privilege grants are added | Post-15 / Phase 17 |
+| Webhook metadata ingestion is synchronous | Investigation execution is handed off to the queue after commit in Celery mode; per-IP webhook rate limit bounds request bursts | Continuous |
 | Installation token cache is per process | Each API/worker process mints its own token; acceptable at current scale | Phase 17 |
 | S3 adapter tested with a fake client only | No live object storage locally | Phase 17 |
 | Redaction is pattern-based | Unknown/bespoke secrets can be missed; ruleset versioned | Continuous, documented |
 | Parsed log signals are computed on demand | No persisted parse output yet; bounded CPU per request; evidence excerpts are persisted from parsed signals | Continuous, documented |
-| Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped, redacted log excerpts inherit log sensitivity; never storage keys or raw log bodies | Phase 15 (retention/redaction review) |
+| Evidence excerpts stored in PostgreSQL | **Phase 15 review:** bounded (<=500 chars), control-stripped, built only from redacted stored-log excerpts, tenant-scoped via report access; retention follows report/run lifecycle (no separate evidence TTL yet) | Continuous, documented |
 | Optional LLM explanation adapter not built | Deterministic engine is fully functional; no LLM dependency/credential needed | Opt-in future |
 | Historical comparison parses baseline logs within a worker attempt | Bounded to 3 baselines x 50 jobs x 20 logs; subject to task soft/hard time limits | Continuous, documented |
 | Inline synchronous investigate endpoint remains | Manual fallback for local development; production requires `ORCHESTRATION_BACKEND=celery` | Continuous, documented |
 | Live GitHub webhook -> worker -> report not run end to end | Integration tests use fake HTTP transports; Playwright E2E verifies a seeded queued investigation completed by a real Celery worker on isolated Redis | Phase 17 staging |
-| No audit events/actor attribution for investigation transitions | Durable job state machine and reports exist; audit log table not yet written by these routes | Phase 15 |
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
 | Browser E2E not yet wired into CI | Playwright suite passes locally against an isolated seeded stack; CI workflow arrives in Phase 18 | Phase 18 |
 | Frontend served only by Vite dev/preview locally | Production static hosting with CSP/security headers belongs to deployment wiring | Phase 17 |
@@ -1313,12 +1434,17 @@ found 0 vulnerabilities
 
 ## Next implementation task
 
-**Phase 15 - Security hardening**:
+**Phase 16 - Observability**:
 
-1. Add Redis-backed rate limiting for authentication, webhook and mutating API
-   endpoints, with bounded keys, proxy-aware client identification and tests.
-2. Add audit events/actor attribution for security-sensitive and investigation
-   transitions (who triggered/retried/read what), with tenant-scoped queries.
-3. Re-review secret handling, retention/redaction of stored evidence, headers
-   and abuse limits; update threat model, security architecture and tests with
-   actual results and clearly labelled remaining gaps.
+1. Add structured logging/request correlation across API and Celery tasks with
+   secret-safe fields (extend the existing request-id/context logging and
+   audit trail without duplicating sensitive data).
+2. Add operational metrics/instrumentation for request rates/errors/latency,
+   rate-limit rejections, DB/Redis readiness, webhook processing and
+   investigation job outcomes (choose a minimal dependency footprint; document
+   alternatives and cardinality/label security constraints).
+3. Add health/diagnostics and error-tracking readiness appropriate for the
+   modular monolith + workers, with tests and docs; keep logs free of tokens,
+   raw payloads and unbounded user input.
+4. Update threat model/security architecture for any new exposure surface and
+   run the full backend/frontend/E2E verification gates.

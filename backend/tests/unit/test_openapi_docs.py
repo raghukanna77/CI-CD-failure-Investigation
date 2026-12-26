@@ -104,5 +104,8 @@ def test_docs_reference_required_contract_topics() -> None:
         "investigation/status",
         "Role hierarchy",
         "Error envelope",
+        "rate_limited",
+        "Retry-After",
+        "/audit-logs",
     ):
         assert needle in docs, f"docs/api/README.md is missing {needle!r}"

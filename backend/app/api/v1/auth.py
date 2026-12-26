@@ -21,6 +21,7 @@ from app.repositories.organizations import list_organizations_with_roles
 from app.schemas.auth import MembershipOut, MeResponse, UserOut
 from app.security.csrf import derive_csrf_token
 from app.services import auth as auth_service
+from app.services.audit import request_audit_metadata
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -80,7 +81,7 @@ def github_callback(
         raise BadRequestError("GitHub authorization was denied or failed.")
 
     state_cookie = request.cookies.get(settings.oauth_state_cookie_name)
-    ip_address = request.client.host if request.client else None
+    ip_address, user_agent = request_audit_metadata(request, settings)
     _user, raw_token = auth_service.complete_oauth_login(
         db,
         settings=settings,
@@ -89,14 +90,14 @@ def github_callback(
         state=state,
         state_cookie=state_cookie,
         ip_address=ip_address,
-        user_agent=request.headers.get("user-agent"),
+        user_agent=user_agent,
     )
 
     # Revoke a previous session presented by the same browser (session fixation
     # defence) before issuing the new cookie.
     previous = request.cookies.get(settings.session_cookie_name)
     if previous:
-        auth_service.logout(db, previous)
+        auth_service.logout(db, previous, ip_address=ip_address, user_agent=user_agent)
 
     response = RedirectResponse(url=settings.frontend_url, status_code=status.HTTP_302_FOUND)
     response.delete_cookie(
@@ -129,7 +130,8 @@ def github_callback(
 )
 def logout(request: Request, settings: SettingsDep, db: DbSession) -> Response:
     raw_token = request.cookies.get(settings.session_cookie_name)
-    auth_service.logout(db, raw_token)
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    auth_service.logout(db, raw_token, ip_address=ip_address, user_agent=user_agent)
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     response.delete_cookie(
         key=settings.session_cookie_name,

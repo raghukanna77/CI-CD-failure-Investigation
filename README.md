@@ -5,17 +5,19 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-14 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-15 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
 > hypotheses, Celery/Redis investigation orchestration with durable jobs,
 > retries, recovery and scheduled log purge, the React/TypeScript frontend with
-> CSRF protection, the API reference with a committed OpenAPI snapshot, and a
-> Playwright browser E2E suite against an isolated seeded stack are implemented
-> and tested. Security hardening such as rate limiting (Phase 15),
-> observability (Phase 16) and deployment wiring (Phase 17) are not implemented
-> yet. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> CSRF protection, the API reference with a committed OpenAPI snapshot, a
+> Playwright browser E2E suite against an isolated seeded stack, and security
+> hardening (fixed-window per-IP rate limiting backed by Redis with an
+> in-process fallback, and append-only audit events with an admin-only
+> tenant-scoped read endpoint) are implemented and tested. Observability
+> (Phase 16), deployment wiring (Phase 17) and CI/CD (Phase 18) are not
+> implemented yet. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -70,7 +72,12 @@ ci-failure-investigator/
 └── .env.example
 ```
 
-See [frontend/README.md](frontend/README.md) for frontend pages, security model
+Security hardening (Phase 15): rate limits apply per resolved client IP
+(`auth`, `webhook`, `mutation`, `read` buckets) with `429 rate_limited` +
+`Retry-After`; check `RATE_LIMIT_*` in `.env.example`. Audit events are readable
+by organisation admins/owners at
+`GET /api/v1/organizations/{organization_id}/audit-logs`. See
+[frontend/README.md](frontend/README.md) for frontend pages, security model
 and commands.
 
 ## Prerequisites

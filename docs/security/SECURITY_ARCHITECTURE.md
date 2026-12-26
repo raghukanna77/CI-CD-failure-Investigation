@@ -1,12 +1,13 @@
 # Security architecture
 
-- **Version:** 1.9
+- **Version:** 1.10
 - **Date:** 2026-12-26
-- **Scope:** controls implemented through Phase 14 (backend workflow/log
+- **Scope:** controls implemented through Phase 15 (backend workflow/log
   retrieval, redaction, storage, deterministic parsing, classification,
-  historical comparison, evidence/hypotheses, Celery/Redis orchestration, plus
-  the React frontend, CSRF protection and Playwright browser E2E on an isolated
-  seeded stack). Planned controls are labelled **Planned**.
+  historical comparison, evidence/hypotheses, Celery/Redis orchestration,
+  React frontend, CSRF protection, Playwright browser E2E on an isolated
+  seeded stack, fixed-window per-IP rate limiting and append-only audit
+  events/read API). Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -55,8 +56,9 @@ Properties:
 **Not implemented / accepted for now:** PKCE is not used (GitHub's OAuth web
 flow does not require it for confidential clients; the client secret stays
 server-side). Per-session CSRF headers for state-changing API requests are
-implemented (see section 2.9). Rate limiting on login/callback and other
-endpoints is **Planned** (Phase 15).
+implemented (see section 2.9). Auth endpoints are rate-limited per resolved
+client IP (see section 2.10); edge/WAF DDoS protection remains **Planned**
+(Phase 17 deployment).
 
 ## 2. Authorization model (implemented)
 
@@ -550,9 +552,10 @@ Celery 5.7 + Redis 6 are used for **queueing only**; PostgreSQL
   `tests/integration/test_orchestration_api.py`,
   `tests/integration/test_webhooks.py`, `tests/unit/test_config.py`.
 - **Known limits:** local Redis has no TLS (loopback-only); production Redis
-  must use `rediss://` on a private network (Phase 17); rate limiting remains
-  planned (Phase 15); one queue for all task classes; no audit events/actor
-  attribution yet.
+  must use `rediss://` on a private network (Phase 17); one queue for all task
+  classes; API rate limiting is implemented in Phase 15 (section 2.10) and
+  investigation transitions write audit events (section 2.11), but there are
+  no per-tenant task quotas and no automatic audit-log retention yet.
 
 ## 2.9 Frontend and CSRF protection (implemented — Phase 12)
 
@@ -634,6 +637,128 @@ policy, and cannot be forged without `SECRET_KEY`. See
   sessions only (no production bypass) and never call live GitHub. Production
   static-hosting CSP/headers remain **Planned** (Phase 17).
 
+## 2.10 Rate limiting and abuse limits (implemented — Phase 15)
+
+**Decision:** fixed-window counters keyed by bucket + resolved client IP, backed
+by Redis when `REDIS_URL` is configured (production always has Redis for
+Celery) and a bounded in-process limiter for local/test runs.
+
+Why this shape:
+
+- Fixed windows are cheap (one Redis Lua script round trip: atomic `INCR`,
+  `PEXPIRE` on first hit, `PTTL`) and adequate for abuse limits. Sliding
+  windows/token buckets would smooth bursts but need more state or Lua work
+  for little benefit at this stage.
+- IP keying (not session-cookie keying) keeps limits enforceable before
+  authentication and prevents clients from minting fresh buckets by rotating
+  arbitrary `cifi_session` values. The trade-off is that clients sharing one
+  NAT share a budget; documented in the threat model.
+- `X-Forwarded-For` is untrusted input. It is ignored unless
+  `RATE_LIMIT_TRUSTED_PROXY_HOPS=N` is set to the exact number of trusted
+  proxies in front of the API; the client address is then the Nth entry from
+  the right (each proxy appends its peer). Malformed entries fall back to the
+  socket peer.
+- Keys are `HMAC-SHA256(SECRET_KEY, "ratelimit:{bucket}:{identity}")` (plain
+  SHA-256 if no secret is configured) under `RATE_LIMIT_KEY_PREFIX`, so raw
+  IPs/session tokens never become Redis keys or log fields; keys are bounded
+  in length.
+- Redis failure logs a rate-limited warning and falls back to the in-process
+  limiter; an unexpected limiter exception fails open with a warning so an
+  observability/limiter bug does not take down the API. The in-process limiter
+  is bounded (LRU-style eviction at 10,000 keys) and is per worker process.
+
+Middleware order (outermost → innermost): `RequestID` → `SecurityHeaders` →
+`CORS` → `RateLimit` → `CSRF` → `BodySizeLimit` → app. Abuse traffic is
+rejected before CSRF/body parsing, while 429 responses still carry request id,
+security headers and CORS headers.
+
+| Bucket | Matcher | Env var (default per window) |
+|---|---|---|
+| `auth` | `/api/v1/auth` and `/api/v1/auth/*` | `RATE_LIMIT_AUTH_REQUESTS` (30) |
+| `webhook` | `POST /api/v1/webhooks/github` | `RATE_LIMIT_WEBHOOK_REQUESTS` (120) |
+| `mutation` | `POST`/`PUT`/`PATCH`/`DELETE` under `/api/v1` (excluding webhook) | `RATE_LIMIT_MUTATION_REQUESTS` (120) |
+| `read` | `GET`/`HEAD`/`OPTIONS` under `/api/v1` | `RATE_LIMIT_READ_REQUESTS` (600) |
+
+Health probes and docs are not limited. `RATE_LIMIT_WINDOW_SECONDS` defaults to
+60. A rejected request returns `429` with the standard envelope
+(`{"error":{"code":"rate_limited",...}}`), `Retry-After` (seconds until the
+current window resets), `X-RateLimit-Limit` and `X-RateLimit-Remaining: 0`.
+Production rejects `RATE_LIMIT_ENABLED=false`; `RATE_LIMIT_KEY_PREFIX` must
+match `[a-z0-9][a-z0-9:_-]{0,63}`.
+
+**Tests:** `tests/unit/test_rate_limit.py` (IP resolution with 0/1/2 trusted
+hops, malformed/short headers, IPv6 normalisation, non-IP sanitisation, rule
+selection, key hashing/non-reversibility, in-memory window/reset/bounded
+eviction, Redis script response parsing and backend-error fallback),
+`tests/integration/test_rate_limit_middleware.py` (429 envelope/headers,
+independent buckets, webhook limiting before signature check, CORS preserved
+on 429, rotating session cookies cannot bypass IP limit, `X-Forwarded-For`
+ignored by default and honoured with trusted hops, disabled mode, fail-open
+with warning), `tests/unit/test_config.py` (production requires enabled
+limiting, key-prefix validation). The Lua limiter was smoke-tested against
+local Redis: first two requests allowed (`remaining` 1 then 0), third blocked
+with `retry_after=5`.
+
+**Remaining limits:** per-IP (NAT sharing); in-process fallback is per process;
+no edge/WAF DDoS control; no per-tenant task quota; API/webhook ingestion still
+does bounded synchronous DB work.
+
+## 2.11 Audit logging (implemented — Phase 15)
+
+**Decision:** append-only `audit_logs` rows written in the same database
+transaction as the action they describe, exposed through an admin-only,
+tenant-scoped read endpoint.
+
+- Helper: `app/services/audit.py` (`record_audit`) stages `AuditLog` rows in
+  the caller's session; each caller commits with its state change, so an audit
+  row cannot exist for a rolled-back action and vice versa. `context` is
+  sanitised recursively, depth/length bounded, truncated to `{"truncated": true}`
+  if the serialised JSON exceeds 4 KB, and must only contain identifiers,
+  enums and booleans. `resource_id` is capped at 64 chars, `ip_address` at 45
+  (resolved with the same proxy-aware client-IP logic as rate limiting),
+  `user_agent` at 512 with control characters/newlines stripped.
+- Events written:
+  - `auth.login`, `auth.logout` (actor user, `organization_id` null because
+    login precedes/does not select an organisation; logout uses the resolved
+    session's user).
+  - `organization.member_role_updated` (previous/new role, target user id) and
+    `organization.member_removed` (role, target user id); no-op role changes
+    write nothing.
+  - `repository.monitoring_updated`.
+  - `github.installation_flow_started`, `github.installation_linked`,
+    `github.installation_synced`, `github.installation_unlinked`.
+  - `workflow.runs_synced`, `workflow.run_logs_fetched`,
+    `workflow.job_log_fetched`, `workflow.log_read`,
+    `workflow.log_analysis_read`.
+  - `investigation.classified` (inline, report/category/engine version),
+    `investigation.queued` (source `api`/`webhook`, job id, published flag),
+    `investigation.report_read`, `investigation.completed`,
+    `investigation.failed`, `investigation.requeued` (worker/recovery events
+    have `actor_user_id = null` and a system context).
+- Secrets/raw logs never enter `context`: tests assert login audit metadata
+  does not contain the raw session cookie or OAuth state
+  (`tests/integration/test_audit_api.py`) and OpenAPI contract tests forbid
+  secret-shaped response fields.
+- Read API: `GET /api/v1/organizations/{organization_id}/audit-logs` requires
+  `admin` (`AdminAccess`; viewer/developer `403`, non-member/cross-tenant
+  `404`), returns newest-first rows (`limit` 1-100, default 50) with actor
+  login, resolved IP, sanitised User-Agent, bounded context and timestamp.
+  Auth events with `organization_id = null` are intentionally not listed.
+  There is no update/delete route; `audit_logs` rows are never mutated by the
+  application.
+- **Gap:** rows are append-only by application convention, not yet enforced by
+  a DB grant/trigger, and there is no automatic retention/purge job. Both are
+  documented in the threat model as remaining work; evidence excerpt retention
+  was reviewed in Phase 15 and follows the report/run lifecycle (bounded
+  redacted excerpts only, no raw logs in PostgreSQL).
+
+**Tests:** `tests/unit/test_audit.py` (sanitisation, bounds, invalid actions),
+`tests/integration/test_audit_api.py` (role change/removal/monitoring audit
+fields, RBAC, tenant isolation, ordering/limit validation, login/logout events,
+no cookie/state leakage), `tests/integration/test_orchestration_jobs.py`
+(worker completion system event), plus existing suites still pass with audit
+writes enabled.
+
 ## 3. Transport and HTTP hardening (implemented)
 
 | Control | Detail |
@@ -645,6 +770,8 @@ policy, and cannot be forged without `SECRET_KEY`. See
 | Request IDs | `X-Request-ID` accepted only if `[A-Za-z0-9._-]{1,64}`, otherwise generated; echoed on all responses including 404/413; attached to log records via `ContextVar` |
 | Body limit | `MAX_REQUEST_BODY_BYTES` (default 1 MB); checks `Content-Length` and counts chunked bytes; returns `413` envelope |
 | CSRF | Per-session HMAC `X-CSRF-Token` required on cookie-authenticated unsafe methods (`403 csrf_failed`); webhook HMAC endpoint exempt; token issued in response header with `no-store` |
+| Rate limiting | Fixed-window per-IP limits on auth/webhook/mutation/read API buckets (`429 rate_limited` + `Retry-After`/rate headers); Redis-backed with bounded in-process fallback; spoofable `X-Forwarded-For` ignored unless `RATE_LIMIT_TRUSTED_PROXY_HOPS` is configured |
+| Audit trail | Append-only `audit_logs` written atomically with auth, membership, repository, GitHub, workflow/log and investigation actions; admin-only tenant-scoped read endpoint (`GET .../audit-logs`); no update/delete route |
 | Docs exposure | `/docs`, `/redoc`, `/openapi.json` disabled by default in production; `DOCS_ENABLED` overrides |
 | Error responses | Uniform envelope; validation errors stripped to location/message/type; unexpected exceptions return generic 500 and are logged server-side |
 | Secrets | `DATABASE_URL`, `GITHUB_OAUTH_CLIENT_SECRET`, `SECRET_KEY`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` and `LOG_S3_SECRET_ACCESS_KEY` are `SecretStr`; settings validation uses `hide_input_in_errors=True`; `SECRET_KEY` (>= 32 chars) is required in production and whenever OAuth is configured; `GITHUB_WEBHOOK_SECRET` is required in production when the GitHub App is configured |
@@ -656,6 +783,13 @@ policy, and cannot be forged without `SECRET_KEY`. See
   one investigation job per run attempt, confidence/relevance range checks,
   enum check constraints, foreign-key cascades.
 - Session and OAuth-state tokens stored only as SHA-256 hashes.
+- `audit_logs` is append-only by application behaviour (insert-only helper, no
+  update/delete API); raw logs/tokens/secrets are excluded from its bounded
+  context. Database-level append-only grants and retention purge are **Planned**
+  (post-Phase-15 hardening / Phase 17 least-privilege role).
+- Evidence excerpts in PostgreSQL are bounded (<=500 chars), control-stripped
+  and derived from redacted stored-log excerpts; reviewed in Phase 15 —
+  retention follows the report/run lifecycle (no separate TTL yet).
 - PostgreSQL runs in Docker bound to `127.0.0.1:5432` for local development.
 - **Planned (Phase 17):** separate least-privilege runtime DB role vs migration
   role; TLS to PostgreSQL; encrypted backups.
@@ -664,8 +798,8 @@ policy, and cannot be forged without `SECRET_KEY`. See
 
 | Area | Control | Phase |
 |---|---|---|
-| Rate limiting | Redis-backed limits on login, callbacks, webhooks, API | 15 |
-| Logs / evidence | Evidence retention review (frontend rendering is implemented as text) | 15 |
+| Audit/evidence retention | Automatic audit-log retention/purge and DB-level append-only grants; optional separate evidence TTL | Post-15 / 17 |
+| Abuse quotas | Per-tenant task quotas and edge/WAF DDoS protection; trusted-proxy hops must match the deployment topology | Post-15 / 17 |
 | Frontend hosting | Static SPA serving with restrictive CSP and security headers | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | Non-root, read-only rootfs, `cap_drop: ALL`, Trivy scans | 17 |
@@ -692,3 +826,17 @@ npm audit --audit-level=high
 # Requires Compose PostgreSQL/Redis and Playwright Chromium:
 npm run test:e2e
 ```
+
+Phase 15 tests specifically:
+
+```bash
+cd backend
+uv run pytest tests/unit/test_rate_limit.py tests/unit/test_audit.py \
+  tests/integration/test_rate_limit_middleware.py \
+  tests/integration/test_audit_api.py \
+  tests/integration/test_orchestration_jobs.py -q
+```
+
+Rate limiting uses Redis automatically when `REDIS_URL` is set in the
+backend environment (production always sets it). Without it the bounded
+in-process limiter is used, which is intended for local/test only.

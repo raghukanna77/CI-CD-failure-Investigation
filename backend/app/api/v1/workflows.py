@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.deps import (
     DbSession,
@@ -34,6 +34,7 @@ from app.schemas.workflows import (
     WorkflowRunOut,
 )
 from app.services import workflow_logs
+from app.services.audit import record_audit, request_audit_metadata
 from app.services.workflow_logs import fetch_job_log, fetch_run_logs, sync_repository_runs
 
 router = APIRouter(prefix="/repositories", tags=["workflows"])
@@ -104,6 +105,7 @@ def get_workflow_run(
     summary="Pull recent workflow runs from GitHub",
 )
 def sync_workflow_runs(
+    request: Request,
     access: DeveloperRepository,
     db: DbSession,
     settings: SettingsDep,
@@ -114,6 +116,18 @@ def sync_workflow_runs(
         client=client,
         settings=settings,
         repository=access.repository,
+    )
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    record_audit(
+        db,
+        action="workflow.runs_synced",
+        organization_id=access.repository.installation.organization_id,
+        actor_user_id=access.membership.user_id,
+        resource_type="repository",
+        resource_id=access.repository.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={"runs_synced": summary.runs_synced, "jobs_synced": summary.jobs_synced},
     )
     db.commit()
     return RunSyncOut(runs_synced=summary.runs_synced, jobs_synced=summary.jobs_synced)
@@ -126,6 +140,7 @@ def sync_workflow_runs(
 )
 def fetch_workflow_run_logs(
     run_id: uuid.UUID,
+    request: Request,
     access: DeveloperRepository,
     db: DbSession,
     settings: SettingsDep,
@@ -145,6 +160,23 @@ def fetch_workflow_run_logs(
         run=run,
         force=force,
     )
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    record_audit(
+        db,
+        action="workflow.run_logs_fetched",
+        organization_id=access.repository.installation.organization_id,
+        actor_user_id=access.membership.user_id,
+        resource_type="workflow_run",
+        resource_id=run.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={
+            "force": force,
+            "stored": summary.stored,
+            "skipped": summary.skipped,
+            "failed": summary.failed,
+        },
+    )
     db.commit()
     return LogFetchOut(stored=summary.stored, skipped=summary.skipped, failed=summary.failed)
 
@@ -156,6 +188,7 @@ def fetch_workflow_run_logs(
 )
 def fetch_workflow_job_log(
     job_id: uuid.UUID,
+    request: Request,
     access: DeveloperRepository,
     db: DbSession,
     settings: SettingsDep,
@@ -175,6 +208,22 @@ def fetch_workflow_job_log(
         job=job,
         force=force,
     )
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    record_audit(
+        db,
+        action="workflow.job_log_fetched",
+        organization_id=access.repository.installation.organization_id,
+        actor_user_id=access.membership.user_id,
+        resource_type="workflow_job",
+        resource_id=job.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={
+            "force": force,
+            "size_bytes": log.size_bytes,
+            "is_truncated": bool(log.is_truncated),
+        },
+    )
     db.commit()
     db.refresh(log)
     return WorkflowLogMetadataOut.model_validate(log)
@@ -187,6 +236,7 @@ def fetch_workflow_job_log(
 )
 def read_workflow_job_log(
     job_id: uuid.UUID,
+    request: Request,
     access: ViewerRepository,
     db: DbSession,
     settings: SettingsDep,
@@ -198,7 +248,21 @@ def read_workflow_job_log(
     log = job.log
     if log is None:
         raise NotFoundError("No stored log exists for this job.")
-    return _log_content(log, storage=storage, settings=settings)
+    content = _log_content(log, storage=storage, settings=settings)
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    record_audit(
+        db,
+        action="workflow.log_read",
+        organization_id=access.repository.installation.organization_id,
+        actor_user_id=access.membership.user_id,
+        resource_type="workflow_job",
+        resource_id=job.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={"content_truncated": content.content_truncated},
+    )
+    db.commit()
+    return content
 
 
 @router.get(
@@ -208,6 +272,7 @@ def read_workflow_job_log(
 )
 def analyze_workflow_job_log(
     job_id: uuid.UUID,
+    request: Request,
     access: ViewerRepository,
     db: DbSession,
     settings: SettingsDep,
@@ -220,4 +285,17 @@ def analyze_workflow_job_log(
     if log is None:
         raise NotFoundError("No stored log exists for this job.")
     parsed = workflow_logs.parse_stored_log(storage=storage, settings=settings, log=log)
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    record_audit(
+        db,
+        action="workflow.log_analysis_read",
+        organization_id=access.repository.installation.organization_id,
+        actor_user_id=access.membership.user_id,
+        resource_type="workflow_job",
+        resource_id=job.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={"signal_count": len(parsed.signals), "truncated": parsed.truncated},
+    )
+    db.commit()
     return ParsedLogOut.model_validate(parsed)

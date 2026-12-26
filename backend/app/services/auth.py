@@ -25,6 +25,7 @@ from app.repositories import sessions as session_repo
 from app.repositories.users import get_user_by_github_id
 from app.security.crypto import encrypt_secret
 from app.security.tokens import generate_token, hash_token, tokens_match
+from app.services.audit import record_audit
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,16 @@ def complete_oauth_login(
         ip_address=ip_address,
         user_agent=user_agent,
         github_access_token=access_token,
+    )
+    record_audit(
+        db,
+        action="auth.login",
+        actor_user_id=user.id,
+        resource_type="user",
+        resource_id=user.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={"provider": "github"},
     )
     db.commit()
     logger.info("User signed in (user_id=%s)", user.id)
@@ -195,11 +206,26 @@ def authenticate_session(
     return session_repo.get_active_session_by_hash(db, hash_token(raw_token), now=now or _utcnow())
 
 
-def logout(db: Session, raw_token: str | None) -> None:
+def logout(
+    db: Session,
+    raw_token: str | None,
+    *,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> None:
     if not raw_token:
         return
     now = _utcnow()
     row = session_repo.get_active_session_by_hash(db, hash_token(raw_token), now=now)
     if row is not None:
+        record_audit(
+            db,
+            action="auth.logout",
+            actor_user_id=row.user_id,
+            resource_type="user",
+            resource_id=row.user_id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
         session_repo.revoke_session(db, row, now=now)
         db.commit()

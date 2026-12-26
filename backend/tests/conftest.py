@@ -125,6 +125,9 @@ def api_settings(tmp_path: Path) -> Settings:
         github_webhook_secret="test-webhook-secret",
         log_storage_local_root=tmp_path / "logs",
         log_level="INFO",
+        # Dedicated rate-limit tests enable limits explicitly; the broad API
+        # integration suite makes many requests per test fixture.
+        rate_limit_enabled=False,
     )
 
 

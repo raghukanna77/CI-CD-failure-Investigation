@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.10
+- **Version:** 1.11
 - **Date:** 2026-12-26
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 14
-  and the planned Phase 15-17 architecture.
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 15
+  and the planned Phase 16-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,7 +11,7 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 14)
+### Implemented today (through Phase 15)
 
 ```
 Developer ──HTTPS/HTTP──> React SPA (Vite dev server in development)
@@ -20,10 +20,12 @@ Developer ──HTTPS/HTTP──> React SPA (Vite dev server in development)
                                │
                                v
                           FastAPI (uvicorn) ──TCP 5432──> PostgreSQL 16 (Docker)
-                               │                        └─ durable investigation_jobs, log metadata, reports/classifications/comparisons/evidence/hypotheses
+                               │                        └─ durable investigation_jobs, log metadata, reports/classifications/comparisons/evidence/hypotheses, append-only audit_logs
+                               │                        └─ rate-limit counters in Redis when REDIS_URL is set (in-process fallback otherwise)
+                               ├── RateLimitMiddleware    (fixed-window per-IP limits -> 429 rate_limited)
                                ├── /health, /health/ready
                                ├── /api/v1/auth/*        (GitHub OAuth, sessions)
-                               ├── /api/v1/organizations/*, /api/v1/repositories/*
+                               ├── /api/v1/organizations/*, /api/v1/repositories/* (+ admin audit-logs read)
                                ├── /api/v1/repositories/*/runs, /jobs, /log, /log/analysis
                                ├── /api/v1/repositories/*/runs/*/investigation[/queue|/status]
                                ├── /api/v1/github/*, /api/v1/organizations/*/github/*
@@ -49,8 +51,11 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
   bounded redacted evidence and deterministic root-cause hypotheses persisted in
   `evidence_items`/`root_cause_hypotheses`/`hypothesis_evidence`; durable
   investigation jobs with idempotent enqueue, worker locking, bounded retries,
-  stale recovery and scheduled expired-log purge. Redis is a JSON-only broker
-  with no result backend; PostgreSQL remains the source of truth.
+  stale recovery and scheduled expired-log purge; fixed-window rate limiting
+  keyed by resolved client IP (Redis-backed with in-process fallback); and
+  append-only, tenant-scoped audit events with actor/IP attribution and an
+  admin-only read endpoint. Redis is a JSON-only broker with no result backend;
+  PostgreSQL remains the source of truth.
 - PostgreSQL runs in a container bound to `127.0.0.1:5432`
   (`docker-compose.yml`). Log bodies live in local filesystem storage
   (development) or S3-compatible object storage; PostgreSQL holds metadata,
@@ -64,10 +69,10 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 
 - Optional LLM explanation adapter (evidence-bounded, no tools, must not
   override deterministic analysis).
-- Redis-backed rate limiting (Phase 15); dedicated worker/beat containers and
-  production Redis TLS (Phase 17).
-- Audit events/actor attribution for investigation transitions (Phase 15).
+- Dedicated worker/beat containers and production Redis TLS (Phase 17).
 - Application containers (Phase 17).
+- Automatic audit-log retention/purge and per-tenant task quotas (tracked
+  post-Phase-15; audit rows are append-only with no API update/delete).
 
 Threats below cover both what exists and what is about to be built, because
 security decisions made in Phase 3-6 are expensive to reverse.
@@ -95,12 +100,12 @@ security decisions made in Phase 3-6 are expensive to reverse.
 | ID | Boundary | Protocol / auth today | Status |
 |---|---|---|---|
 | B1 | Browser → frontend | React SPA over HTTP on Vite dev proxy locally; HTTPS + static hosting with CSP/security headers in production | Implemented (Phase 12); production TLS/CSP hosting planned Phase 17 |
-| B2 | Frontend → backend API | Same-origin `/api` proxy (HTTP local, HTTPS production) + `HttpOnly`/`SameSite=Lax` session cookie + per-session `X-CSRF-Token` header on unsafe methods | Implemented (Phase 12); production TLS planned Phase 17 |
+| B2 | Frontend → backend API | Same-origin `/api` proxy (HTTP local, HTTPS production) + `HttpOnly`/`SameSite=Lax` session cookie + per-session `X-CSRF-Token` header on unsafe methods; fixed-window per-IP rate limits | Implemented (Phases 12/15); production TLS planned Phase 17 |
 | B3 | Backend → PostgreSQL | TCP + password; `SecretStr`; loopback-only locally | Partial (no TLS locally, single DB role) |
 | B4 | Backend → Redis | TCP + password, loopback-bound locally (Redis 7, AOF) | Implemented locally (Phase 11); TLS/private network planned Phase 17 |
 | B5 | Backend → Celery workers | Redis broker, JSON-only serialization, durable PostgreSQL job guard, idempotent workers | Implemented (Phase 11) |
 | B6 | Backend → GitHub API | HTTPS + App JWT (RS256, 9 min) / cached installation token | Implemented |
-| B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 over raw body; delivery ID idempotency; 1 MB body cap | Implemented (rate limiting planned) |
+| B7 | GitHub → webhook endpoint | HTTPS + HMAC-SHA256 over raw body; delivery ID idempotency; 1 MB body cap; per-IP webhook rate limit | Implemented (Phases 5/15) |
 | B8 | GitHub logs → redaction/storage/parser | Untrusted bytes; bounded download, control-sequence stripping and secret redaction before storage; deterministic bounded parser; frontend renders as escaped text | Implemented Phases 6-12 |
 | B9 | Containers → host | Docker isolation | Partial (Postgres/Redis local containers; no app image yet, Phase 17) |
 
@@ -145,8 +150,13 @@ Planned / Accepted.
   missing header rejected; wrong secret rejected; unconfigured secret returns
   `503` (`backend/tests/integration/test_webhooks.py`,
   `backend/tests/unit/test_webhook_signature.py`).
-- **Status:** **Implemented — Phase 5.** Rate limiting on the unauthenticated
-  endpoint remains **Planned** (Phase 11/15).
+- **Status:** **Implemented — Phase 5; abuse-limited — Phase 15.** The
+  unauthenticated webhook endpoint has a per-IP fixed-window rate limit
+  (`RATE_LIMIT_WEBHOOK_REQUESTS`, default 120/60 s) that runs before signature
+  verification and returns `429 rate_limited` with `Retry-After`
+  (`tests/integration/test_rate_limit_middleware.py`). Rate limiting is not a
+  substitute for internet edge DDoS protection; the endpoint still requires a
+  valid HMAC signature for any state change.
 
 ### T02 — Login CSRF / OAuth code injection (Spoofing) — High
 
@@ -264,22 +274,31 @@ Planned / Accepted.
 - **Scenario:** an investigation is retried or modified; nobody can prove who
   triggered it or what changed.
 - **Impact:** unreliable diagnosis history; impossible incident review.
-- **Mitigation:** append-only `investigation_events`; structured logs with
-  actor + correlation ID; `engine_version` stored per investigation.
-- **Verification test:** state transitions produce events; events cannot be
-  updated through the API.
-- **Status:** **Partial — Phase 8-10.** `investigation_jobs`,
-  `investigation_reports`, `failure_classifications`,
-  `historical_comparisons`, `evidence_items`, `root_cause_hypotheses` and
-  `hypothesis_evidence` exist, forced reclassification increments the job
-  attempt and replaces child rows, and `engine_version` is stored per report;
-  structured logs exist (`backend/app/core/logging.py`). Phase 11 adds durable
-  job state transitions (`queued`/`running`/`completed`/`failed`, attempts,
-  `failure_count`, safe error codes) and recovery, but there is still no
-  append-only `investigation_events` table or actor attribution for who
-  triggered/queued/reclassified an investigation (audit log table exists but is
-  not written by these routes; `POST .../investigation/queue` does not record
-  the acting user).
+- **Mitigation:** append-only `audit_logs` rows written in the same
+  transaction as the state change; structured logs with actor + correlation
+  ID; `engine_version` stored per investigation; admin-only tenant-scoped
+  `GET /api/v1/organizations/{organization_id}/audit-logs` with no
+  update/delete route.
+- **Verification test:** state transitions produce audit events with actor/IP/
+  context; audit rows cannot be updated through the API; tenant isolation on
+  the read endpoint.
+- **Status:** **Implemented — Phases 11/15.** `audit_logs` (created in the
+  Phase 2 schema) now records: `auth.login` / `auth.logout` (user actor, no
+  organisation), membership role changes/removals, repository monitoring
+  updates, GitHub installation flow start/link/sync/unlink, workflow run sync,
+  log fetch/read/analysis, and investigation inline/queued/completed/failed/
+  requeued transitions (worker/recovery events have a null actor and a system
+  context). Rows are written atomically with the state change via
+  `app/services/audit.py`; `context` is bounded to 4 KB and accepts only
+  identifiers/enums/booleans, never raw logs, cookies, OAuth tokens or
+  secrets (`tests/unit/test_audit.py`). The admin read endpoint is newest-first,
+  limited to 1-100 rows, tenant-scoped via `AdminAccess` (viewer/developer
+  `403`, cross-tenant/non-member `404`) and hides organisation-less auth
+  events (`tests/integration/test_audit_api.py`). Worker completion events are
+  asserted in `tests/integration/test_orchestration_jobs.py`
+  (`test_worker_completion_records_system_audit_event`). **Gap:** no automatic
+  audit-log retention/purge yet and no immutability constraint at the DB role
+  level; both are tracked for later hardening.
 
 ### T08 — Secret leakage via logs or error responses (Information disclosure) — High
 
@@ -295,8 +314,12 @@ Planned / Accepted.
   `test_non_postgres_url_is_rejected_without_echoing_the_value`);
   `backend/tests/integration/test_error_handling.py`
   (`test_unhandled_exception_returns_generic_500`).
-- **Status:** **Implemented and tested** for Phase 1 paths. New secret-bearing
-  code (GitHub keys, tokens) must reuse `SecretStr`.
+- **Status:** **Implemented and tested** for Phase 1 paths; Phase 15 audit
+  contexts contain only bounded identifiers/enums/booleans (no raw logs,
+  tokens, cookies, IP is bounded to 45 chars, User-Agent to 512 chars and
+  control characters stripped) and audit responses are covered by the OpenAPI
+  secret-field contract tests. New secret-bearing code (GitHub keys, tokens)
+  must reuse `SecretStr`.
 
 ### T09 — Cross-tenant object access / IDOR (Information disclosure) — Critical
 
@@ -325,7 +348,9 @@ Planned / Accepted.
   (`tests/integration/test_comparisons_api.py`: baselines are restricted to the
   same repository and never pick another tenant's runs) and persisted
   evidence/hypotheses (`tests/integration/test_evidence_api.py`: viewer read vs
-  cross-tenant `404`). Every future repository-scoped route must keep using
+  cross-tenant `404`) and admin audit logs (`test_audit_api.py`: viewer/
+  developer `403`, cross-tenant admin `404`, newest-first/limit validation).
+  Every future repository-scoped route must keep using
   `require_repository_role` + repository-scoped lookups.
 
 ### T10 — Secrets embedded in CI logs (Information disclosure) — High
@@ -487,8 +512,10 @@ Planned / Accepted.
   (`LOG_PURGE_BATCH_SIZE=100`, `LOG_PURGE_MAX_BATCHES=10`) and broker
   `worker_prefetch_multiplier=1` (`tests/unit/test_orchestration.py`,
   `tests/integration/test_orchestration_jobs.py`). Live Redis smoke test
-  verified publish/consume/execute. Redis memory/connections still lack
-  per-tenant quotas and rate limiting (Phase 15).
+  verified publish/consume/execute. Phase 15 adds per-IP API/auth/webhook
+  rate limiting (Redis-backed when `REDIS_URL` is configured) and bounded
+  audit contexts; Redis memory/connections still lack per-tenant task quotas
+  (tracked post-Phase-15).
 
 ### T14 — Archive bomb / zip slip (Denial of service / path traversal) — High
 
@@ -515,21 +542,35 @@ Planned / Accepted.
 - **Scenario:** repeated calls to auth callbacks, webhook endpoint, or future
   sync endpoints exhaust CPU/DB connections.
 - **Impact:** outage for legitimate users.
-- **Mitigation:** rate limiting (Redis-backed, Phase 15), request body size
-  cap, pagination caps, webhook processing handing investigation execution to
-  the queue after commit.
-- **Verification test:** N requests over the limit → `429`; oversized body →
-  `413`.
-- **Status:** **Partial.** Request body size limit (default 1 MB, chunked
-  bodies counted) returns `413` with tests; webhook body cap
-  (`WEBHOOK_MAX_BODY_BYTES`) and signature rejection bound unauthenticated
-  webhook work. In Celery mode, webhook investigation work is persisted and
-  published after commit, and queue/status endpoints are authenticated with
-  RBAC and bounded database queries
-  (`tests/integration/test_orchestration_api.py`,
-  `tests/integration/test_webhooks.py`). Rate limiting on auth/webhooks/API
-  remains **Planned** (Phase 15); API/webhook ingestion itself still executes
-  bounded synchronous DB handling.
+- **Mitigation:** fixed-window per-IP rate limits (`RateLimitMiddleware`) on
+  auth (`RATE_LIMIT_AUTH_REQUESTS=30/min`), webhooks
+  (`RATE_LIMIT_WEBHOOK_REQUESTS=120/min`), mutating API calls
+  (`RATE_LIMIT_MUTATION_REQUESTS=120/min`) and read API calls
+  (`RATE_LIMIT_READ_REQUESTS=600/min`), request body size cap, pagination
+  caps, webhook processing handing investigation execution to the queue after
+  commit.
+- **Verification test:** N requests over the limit → `429 rate_limited` with
+  `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`, security,
+  request-id and CORS headers preserved; oversized body → `413`.
+- **Status:** **Implemented — Phase 15**, with residual limits. Keys are
+  HMAC/SHA-256 digests of `bucket + resolved client IP` (never raw tokens/IPs),
+  all buckets are keyed by IP (session-cookie rotation cannot mint fresh
+  buckets), `X-Forwarded-For` is ignored unless
+  `RATE_LIMIT_TRUSTED_PROXY_HOPS` is configured, and a limiter failure fails
+  open with a warning. Redis backs shared counters when `REDIS_URL` is set;
+  without it a bounded in-process limiter is used. Production rejects
+  `RATE_LIMIT_ENABLED=false`. Tests:
+  `tests/unit/test_rate_limit.py`,
+  `tests/integration/test_rate_limit_middleware.py`,
+  `tests/unit/test_config.py`; the Lua limiter was also smoke-tested against
+  the local Redis service. Verified request body limit (1 MB, chunked bodies
+  counted) → `413`; webhook cap/signature rejection bounds unauthenticated
+  work; Celery mode publishes investigation tasks after commit and
+  queue/status endpoints are authenticated with RBAC and bounded queries.
+  **Residual risk:** limits are per-IP, so clients behind one NAT share a
+  budget; in-process fallback is per worker process; there is no edge/WAF DDoS
+  protection yet; API/webhook ingestion still executes bounded synchronous DB
+  handling. No per-tenant task quota exists yet.
 
 ### T16 — SQL injection (Elevation of privilege) — Medium
 
@@ -662,21 +703,21 @@ Planned / Accepted.
 | Limitation | Impact | Revisit |
 |---|---|---|
 | Static frontend hosting CSP/security headers | The SPA has no HTML injection path and React escapes text, but the production static server's CSP/headers are not configured yet | Phase 17 |
-| No rate limiting on API/auth/GitHub/webhook endpoints | Do not expose publicly until implemented; webhook requires a valid HMAC signature and is body-capped; queue/status endpoints require auth/RBAC | Phase 15 |
+| Rate limits are per-IP with no edge/WAF layer | Clients behind one NAT share a budget; in-process fallback (without Redis) is per worker; production requires Redis/Celery and rejects disabled limiting | Phase 17 deployment |
 | Webhook payloads stored verbatim (bounded by `WEBHOOK_MAX_BODY_BYTES`) | Payloads of ignored events are retained in `webhook_deliveries` until retention jobs exist | Phase 6/11 |
-| Webhook metadata ingestion is synchronous in the request | Investigations are handed off to Celery after commit in celery mode, but bursts still hold DB connections briefly | Phase 15 |
+| Webhook metadata ingestion is synchronous in the request | Investigations are handed off to Celery after commit in celery mode, but bursts still hold DB connections briefly; per-IP webhook limit bounds request rate | Continuous |
+| No automatic audit-log retention/purge | `audit_logs` is append-only and admin/tenant-scoped, but rows (IP/User-Agent/bounded context) accumulate until a retention job exists | Post-Phase-15 observability |
 | Workflow metadata is ingested for every installation repository | Storage grows for unmonitored repos; investigation auto-enqueue filters by `monitoring_enabled` | Continuous, documented |
 | Installation tokens cached per process | API and worker processes each mint one token; unlink removes local rows but GitHub token expires on its TTL | Phase 17 |
 | Repositories deselected from an installation are deleted locally | Cascades their workflow runs | Phase 6 (soft delete if history needed) |
 | No TLS to PostgreSQL locally | Loopback only | Phase 17 |
 | Secret detection is pattern-based | Misses bespoke/encoded secrets; documented in T10 | Revisit with ruleset version bumps |
-| No audit trail for investigations | Durable job rows/reports exist but no actor events/audit log writes; forced reclassification and queued runs are not attributable | Phase 15 |
-| Evidence excerpts stored in PostgreSQL | Bounded (<=500 chars), control-stripped redacted excerpts inherit log sensitivity; retention follows report/run lifecycle | Phase 15 |
+| Evidence excerpts stored in PostgreSQL | **Reviewed — Phase 15:** bounded (<=500 chars), control-stripped, built only from redacted stored-log excerpts, tenant-scoped through report access; retention follows the report/run lifecycle (no separate evidence TTL yet) | Future retention policy |
+| Audit and evidence rows are not database-enforced append-only | Application has no audit update/delete route and audit helper only inserts; a compromised runtime DB role could still modify rows until least-privilege DB roles/grants are added | Phase 17 |
 | Optional LLM explanation adapter not built | Deterministic engine fully covers diagnosis/evidence/hypotheses; no LLM dependency or credential handling exists | Opt-in future |
 | Inline mode executes investigations synchronously | Development/manual fallback only; production requires Celery + Redis | Continuous, documented |
 | Local Redis has no TLS and uses a shared password | Loopback-bound dev broker only; production needs private network/TLS/ACLs | Phase 17 |
-| No per-tenant task quotas or rate limiting | Authenticated queue endpoint + webhook HMAC limit abuse, but a tenant can still enqueue heavy work | Phase 15 |
-| No investigation audit events/actor attribution | Durable job rows and reports exist; who queued/reclassified is not recorded | Phase 15 |
+| No per-tenant task quotas | Per-IP API rate limits and webhook HMAC limit request abuse, but an authenticated member can still enqueue heavy work up to the request rate | Post-Phase-15 |
 | `pytest` Starlette/httpx deprecation warning | Test tooling only, no runtime impact | Upstream `httpx2` support |
 
 ## 8. Risk register (summary)
@@ -684,7 +725,7 @@ Planned / Accepted.
 | ID | Threat | Severity | Status | Target phase |
 |---|---|---|---|---|
 | T09 | Cross-tenant IDOR | Critical | **Implemented** (current endpoints) | 3/5/6/8/9/10 |
-| T01 | Forged webhook | High | **Implemented** | 5 |
+| T01 | Forged webhook | High | **Implemented** (HMAC + per-IP rate limit) | 5/15 |
 | T02 | Login CSRF | High | **Implemented** | 3 |
 | T03 | Session theft | High | **Implemented** | 3 |
 | T22 | Installation hijacking | High | **Implemented** | 4 |
@@ -700,8 +741,8 @@ Planned / Accepted.
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |
 | T06 | Log/terminal injection | Medium | **Implemented** (backend strip/redaction + React text rendering/URL allowlists; static-hosting CSP Phase 17) | 6/8/10/12 |
-| T07 | Missing audit trail | Medium | Partial | 3/7/10 |
-| T15 | Unauthenticated DoS | Medium | Partial (body cap, webhook HMAC, post-commit queue handoff; rate limiting pending) | 15 |
+| T07 | Missing audit trail | Medium | **Implemented** (append-only audit rows for auth, membership, GitHub, workflow/log and investigation transitions; admin read endpoint; retention pending) | 3/7/10/11/15 |
+| T15 | Unauthenticated DoS | Medium | **Implemented** (per-IP rate limits on auth/webhook/API + body cap + webhook HMAC + post-commit queue handoff; no edge WAF or per-tenant quota) | 15 |
 | T16 | SQL injection | Medium | Implemented by construction | - |
 | T18 | Container privilege | Medium | Planned | 17 |
 | T20 | Malicious agent skill | Medium | Partial | now |
@@ -717,5 +758,7 @@ Re-run this threat model when:
 - an LLM adapter is added (Phase 10),
 - the broker/worker topology or queue tasks change (Phase 11),
 - frontend routes, client-side rendering or CSRF/CORS handling change (Phase 12),
+- rate limits, audit events, proxy trust or HTTP middleware change (Phase 15),
+- observability/retention behaviour changes (Phase 16),
 - the first container image is built (Phase 17),
 - any new external integration or data store is introduced.

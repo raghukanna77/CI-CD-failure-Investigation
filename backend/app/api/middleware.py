@@ -6,8 +6,12 @@ issues of the wrapper class and adds negligible overhead per request.
 
 Ordering (outermost first, see ``register_middleware``):
 1. ``RequestIDMiddleware`` - every response, including errors, carries an id.
-2. ``BodySizeLimitMiddleware`` - reject oversized payloads before parsing.
-3. ``SecurityHeadersMiddleware`` - attach headers to every response.
+2. ``SecurityHeadersMiddleware`` - attach headers to every response.
+3. CORS - allowed origins receive CORS headers on all responses including 429.
+4. ``RateLimitMiddleware`` - abuse limits on auth/webhook/mutating endpoints.
+5. ``CSRFMiddleware`` - reject cookie-authenticated unsafe requests without a
+   valid per-session CSRF header.
+6. ``BodySizeLimitMiddleware`` - reject oversized payloads before parsing.
 """
 
 from __future__ import annotations
@@ -20,24 +24,44 @@ import uuid
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.config import Settings
 from app.core.request_context import request_id_var
+from app.security.client_ip import resolve_client_ip_from_scope
 from app.security.csrf import csrf_tokens_match, derive_csrf_token
+from app.security.rate_limit import (
+    RateLimiter,
+    build_rate_limit_key,
+    select_rate_limit_rule,
+)
 
 logger = logging.getLogger(__name__)
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
-async def _send_json_error(send: Send, status_code: int, code: str, message: str) -> None:
+async def _send_json_error(
+    send: Send,
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> None:
     body = json.dumps({"error": {"code": code, "message": message}}).encode()
+    response_headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode()),
+    ]
+    if headers:
+        response_headers.extend(
+            (name.lower().encode("latin-1"), value.encode("latin-1"))
+            for name, value in headers.items()
+        )
     await send(
         {
             "type": "http.response.start",
             "status": status_code,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode()),
-            ],
+            "headers": response_headers,
         }
     )
     await send({"type": "http.response.body", "body": body})
@@ -230,6 +254,90 @@ class CSRFMiddleware:
         await _send_json_error(send, 403, "csrf_failed", "CSRF validation failed.")
 
 
+class RateLimitMiddleware:
+    """Reject abusive request rates with ``429 rate_limited``.
+
+    Every bucket is keyed by the resolved client IP. Session-cookie-derived
+    keys were rejected because a client can present arbitrary cookie values to
+    mint unlimited fresh buckets; IP keying keeps limits enforceable before
+    authentication and keeps Redis cardinality bounded by client addresses.
+    Raw IPs are hashed/HMACed before reaching the limiter. ``Retry-After``
+    tells clients when the current window resets.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        settings: Settings,
+        limiter: RateLimiter,
+    ) -> None:
+        self.app = app
+        self.settings = settings
+        self.limiter = limiter
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        method = scope.get("method", "GET").upper()
+        path = scope.get("path", "")
+        rule = select_rate_limit_rule(
+            method=method,
+            path=path,
+            api_v1_prefix=self.settings.api_v1_prefix,
+            settings=self.settings,
+        )
+        if rule is None:
+            await self.app(scope, receive, send)
+            return
+
+        client_ip = resolve_client_ip_from_scope(
+            scope,
+            trusted_proxy_hops=self.settings.rate_limit_trusted_proxy_hops,
+        )
+        identity = f"ip:{client_ip or 'unknown'}"
+        secret_key = (
+            self.settings.secret_key.get_secret_value()
+            if self.settings.secret_key and self.settings.secret_key.get_secret_value()
+            else None
+        )
+        key = build_rate_limit_key(
+            prefix=self.settings.rate_limit_key_prefix,
+            bucket=rule.bucket,
+            identity=identity,
+            secret_key=secret_key,
+        )
+        try:
+            decision = await self.limiter.check(
+                key,
+                limit=rule.limit,
+                window_seconds=self.settings.rate_limit_window_seconds,
+            )
+        except Exception as exc:  # defence in depth: limiter failure is not an outage
+            logger.warning(
+                "Rate limiter raised unexpectedly; allowing request (%s)",
+                type(exc).__name__,
+            )
+            await self.app(scope, receive, send)
+            return
+        if not decision.allowed:
+            logger.info("Rate limit exceeded (bucket=%s)", rule.bucket)
+            await _send_json_error(
+                send,
+                429,
+                "rate_limited",
+                "Too many requests. Please try again later.",
+                headers={
+                    "Retry-After": str(decision.retry_after),
+                    "X-RateLimit-Limit": str(decision.limit),
+                    "X-RateLimit-Remaining": "0",
+                },
+            )
+            return
+        await self.app(scope, receive, send)
+
+
 def _cookie_value(cookie_header: str | None, name: str) -> str | None:
     if not cookie_header:
         return None
@@ -243,26 +351,34 @@ def _cookie_value(cookie_header: str | None, name: str) -> str | None:
 def register_middleware(
     app,
     *,
-    max_body_bytes: int,
-    hsts: bool,
-    cors_origins: list[str] | None = None,
-    session_cookie_name: str = "cifi_session",
-    csrf_secret_key: str | None = None,
+    settings: Settings,
+    rate_limiter: RateLimiter,
 ) -> None:
     """Register middleware in a deterministic order.
 
     Starlette wraps in reverse order of registration, so the last added is the
-    outermost layer: RequestID -> SecurityHeaders -> CORS -> CSRF ->
-    BodySizeLimit -> app.
-    Security headers and the request id therefore also cover 413 responses, and
-    CORS headers cover every response a browser can receive.
+    outermost layer: RequestID -> SecurityHeaders -> CORS -> RateLimit -> CSRF
+    -> BodySizeLimit -> app.
+    Security headers, request id and CORS therefore also cover 429/413
+    responses, and rate limiting runs before CSRF and body parsing so abusive
+    traffic is rejected cheaply.
     """
-    app.add_middleware(BodySizeLimitMiddleware, max_bytes=max_body_bytes)
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes)
     app.add_middleware(
         CSRFMiddleware,
-        session_cookie_name=session_cookie_name,
-        secret_key=csrf_secret_key,
+        session_cookie_name=settings.session_cookie_name,
+        secret_key=(
+            settings.secret_key.get_secret_value()
+            if settings.secret_key and settings.secret_key.get_secret_value()
+            else None
+        ),
     )
+    app.add_middleware(
+        RateLimitMiddleware,
+        settings=settings,
+        limiter=rate_limiter,
+    )
+    cors_origins = settings.cors_allow_origins
     if cors_origins:
         from fastapi.middleware.cors import CORSMiddleware
 
@@ -272,8 +388,14 @@ def register_middleware(
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Content-Type", "Authorization", "X-Request-ID", "X-CSRF-Token"],
-            expose_headers=["X-Request-ID", "X-CSRF-Token"],
+            expose_headers=[
+                "X-Request-ID",
+                "X-CSRF-Token",
+                "Retry-After",
+                "X-RateLimit-Limit",
+                "X-RateLimit-Remaining",
+            ],
             max_age=600,
         )
-    app.add_middleware(SecurityHeadersMiddleware, hsts=hsts)
+    app.add_middleware(SecurityHeadersMiddleware, hsts=settings.hsts_enabled)
     app.add_middleware(RequestIDMiddleware)

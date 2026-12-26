@@ -25,6 +25,7 @@ from app.models.enums import OrganizationRole
 from app.repositories.github_installations import list_installations_for_org
 from app.schemas.github import GithubInstallationOut, InstallationStartOut
 from app.services import github_app as github_app_service
+from app.services.audit import request_audit_metadata
 
 router = APIRouter(tags=["github-app"])
 
@@ -48,17 +49,21 @@ AppClient = Annotated[GitHubAppClient, Depends(get_github_app_client)]
     summary="Start the GitHub App installation flow",
 )
 def start_installation(
+    request: Request,
     access: AdminAccess,
     session_row: CurrentSession,
     settings: SettingsDep,
     db: DbSession,
     response: Response,
 ) -> InstallationStartOut:
+    ip_address, user_agent = request_audit_metadata(request, settings)
     install_url, state = github_app_service.start_installation_flow(
         db,
         settings=settings,
         user=session_row.user,
         organization_id=access.organization.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     response.set_cookie(
         key=settings.github_install_state_cookie_name,
@@ -89,12 +94,14 @@ def list_installations(access: ViewerAccess, db: DbSession) -> list[GithubInstal
 )
 def sync_installation(
     installation_id: int,
+    request: Request,
     access: AdminAccess,
     session_row: CurrentSession,
     settings: SettingsDep,
     db: DbSession,
     client: AppClient,
 ) -> GithubInstallationOut:
+    ip_address, user_agent = request_audit_metadata(request, settings)
     installation = github_app_service.resync_installation(
         db,
         settings=settings,
@@ -103,6 +110,8 @@ def sync_installation(
         session_row=session_row,
         organization_id=access.organization.id,
         installation_id=installation_id,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     return GithubInstallationOut.model_validate(installation)
 
@@ -114,11 +123,20 @@ def sync_installation(
 )
 def unlink_installation(
     installation_id: int,
+    request: Request,
     access: OwnerAccess,
+    session_row: CurrentSession,
+    settings: SettingsDep,
     db: DbSession,
 ) -> Response:
+    ip_address, user_agent = request_audit_metadata(request, settings)
     github_app_service.unlink_installation(
-        db, organization_id=access.organization.id, installation_id=installation_id
+        db,
+        organization_id=access.organization.id,
+        installation_id=installation_id,
+        actor_user_id=session_row.user_id,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -149,6 +167,7 @@ def installation_callback(
     state: str | None = Query(default=None),
 ) -> RedirectResponse:
     state_cookie = request.cookies.get(settings.github_install_state_cookie_name)
+    ip_address, user_agent = request_audit_metadata(request, settings)
     installation = github_app_service.complete_installation_setup(
         db,
         settings=settings,
@@ -159,6 +178,8 @@ def installation_callback(
         state_cookie=state_cookie,
         installation_id=installation_id,
         setup_action=setup_action,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
 
     redirect_url = (

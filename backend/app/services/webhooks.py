@@ -39,6 +39,7 @@ from app.schemas.webhooks import (
     WorkflowRunData,
     WorkflowRunEventPayload,
 )
+from app.services.audit import record_audit
 from app.services.investigation_jobs import enqueue_investigation
 from app.services.workflow_ingestion import (
     find_workflow_run,
@@ -245,6 +246,19 @@ def _handle_workflow_run(db: Session, payload: dict, settings: Settings | None) 
         if result.task is not None:
             pending = db.info.setdefault("pending_investigation_tasks", [])
             pending.append(result.task)
+            record_audit(
+                db,
+                action="investigation.queued",
+                organization_id=repository.installation.organization_id,
+                resource_type="workflow_run",
+                resource_id=run.id,
+                context={
+                    "source": "webhook",
+                    "force": False,
+                    "job_id": str(result.job.id),
+                    "published": True,
+                },
+            )
     return WebhookStatus.PROCESSED
 
 

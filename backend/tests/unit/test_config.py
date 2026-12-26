@@ -257,3 +257,24 @@ def test_celery_queue_name_is_validated(queue: str) -> None:
 def test_orchestration_numeric_bounds_and_cross_field_checks(overrides: dict) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, database_url=VALID_URL, **overrides)
+
+
+def test_production_requires_rate_limiting_enabled() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            database_url=VALID_URL,
+            secret_key="x" * 32,
+            orchestration_backend="celery",
+            redis_url="redis://localhost:6379/0",
+            rate_limit_enabled=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "prefix", ["", "Upper", "has space", "slash/prefix", "a" * 65, "-leading", "a.b"]
+)
+def test_rate_limit_key_prefix_is_validated(prefix: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, database_url=VALID_URL, rate_limit_key_prefix=prefix)

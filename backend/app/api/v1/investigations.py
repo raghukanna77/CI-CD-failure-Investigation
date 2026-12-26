@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from app.api.deps import (
     DbSession,
@@ -33,6 +33,7 @@ from app.schemas.investigations import (
     InvestigationReportOut,
     RootCauseHypothesisOut,
 )
+from app.services.audit import record_audit, request_audit_metadata
 from app.services.investigation_jobs import (
     enqueue_investigation,
     publish_investigation_tasks,
@@ -136,6 +137,7 @@ def _report_out(report) -> InvestigationReportOut:
 )
 def classify_workflow_run(
     run_id: uuid.UUID,
+    request: Request,
     access: DeveloperRepository,
     db: DbSession,
     settings: SettingsDep,
@@ -151,6 +153,24 @@ def classify_workflow_run(
         settings=settings,
         run=run,
         force=force,
+    )
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    record_audit(
+        db,
+        action="investigation.classified",
+        organization_id=access.repository.installation.organization_id,
+        actor_user_id=access.membership.user_id,
+        resource_type="workflow_run",
+        resource_id=run.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={
+            "mode": "inline",
+            "force": force,
+            "report_id": str(report.id),
+            "engine_version": report.engine_version,
+            "primary_category": report.primary_category.value,
+        },
     )
     db.commit()
     return _report_out(report)
@@ -169,6 +189,7 @@ def classify_workflow_run(
 )
 def queue_workflow_run_investigation(
     run_id: uuid.UUID,
+    request: Request,
     access: DeveloperRepository,
     db: DbSession,
     settings: SettingsDep,
@@ -186,6 +207,23 @@ def queue_workflow_run_investigation(
         settings=settings,
         force=force,
         retry_failed=True,
+    )
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    record_audit(
+        db,
+        action="investigation.queued",
+        organization_id=access.repository.installation.organization_id,
+        actor_user_id=access.membership.user_id,
+        resource_type="workflow_run",
+        resource_id=run.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={
+            "source": "api",
+            "force": force,
+            "job_id": str(result.job.id),
+            "published": result.task is not None,
+        },
     )
     db.commit()
     if result.task is not None:
@@ -220,8 +258,10 @@ def get_workflow_run_investigation_status(
 )
 def get_workflow_run_investigation(
     run_id: uuid.UUID,
+    request: Request,
     access: ViewerRepository,
     db: DbSession,
+    settings: SettingsDep,
 ) -> InvestigationReportOut:
     run = workflow_repo.get_run(db, access.repository.id, run_id)
     if run is None:
@@ -229,4 +269,20 @@ def get_workflow_run_investigation(
     report = investigation_repo.get_report_for_run(db, run.id)
     if report is None:
         raise NotFoundError("No investigation report exists for this run.")
+    ip_address, user_agent = request_audit_metadata(request, settings)
+    record_audit(
+        db,
+        action="investigation.report_read",
+        organization_id=access.repository.installation.organization_id,
+        actor_user_id=access.membership.user_id,
+        resource_type="workflow_run",
+        resource_id=run.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        context={
+            "report_id": str(report.id),
+            "primary_category": report.primary_category.value,
+        },
+    )
+    db.commit()
     return _report_out(report)

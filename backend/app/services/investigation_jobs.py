@@ -27,6 +27,7 @@ from app.models.investigation import InvestigationJob, InvestigationReport
 from app.models.workflow import WorkflowRun
 from app.orchestration.dispatcher import InvestigationTask, TaskDispatcher
 from app.repositories.investigations import get_job_for_run
+from app.services.audit import record_audit
 from app.services.investigations import ENGINE_VERSION, persist_report
 from app.storage.logs import LogStorage
 
@@ -369,6 +370,19 @@ def complete_investigation_attempt(
     job.error_message = None
     job.failure_count = 0
     job.task_id = None
+    record_audit(
+        db,
+        action="investigation.completed",
+        organization_id=run.repository.installation.organization_id,
+        resource_type="workflow_run",
+        resource_id=run.id,
+        context={
+            "job_id": str(job.id),
+            "report_id": str(report.id),
+            "engine_version": report.engine_version,
+            "primary_category": report.primary_category.value,
+        },
+    )
     db.flush()
     return report
 
@@ -408,6 +422,20 @@ def record_investigation_failure(
         job.status = InvestigationStatus.FAILED
         job.completed_at = current
         should_retry = False
+    run = db.get(WorkflowRun, run_id)
+    record_audit(
+        db,
+        action="investigation.failed",
+        organization_id=(run.repository.installation.organization_id if run is not None else None),
+        resource_type="workflow_run",
+        resource_id=run_id,
+        context={
+            "job_id": str(job.id),
+            "error_code": job.error_code,
+            "failure_count": failure_count,
+            "retry_scheduled": should_retry,
+        },
+    )
     db.flush()
     return FailureResult(
         job_id=job.id,
@@ -561,6 +589,21 @@ def recover_stale_investigation_jobs(
             tasks.append(
                 InvestigationTask(run_id=job.workflow_run_id, task_id=task_id, force=False)
             )
+        record_audit(
+            db,
+            action="investigation.failed"
+            if job.status is InvestigationStatus.FAILED
+            else "investigation.requeued",
+            organization_id=_run_organization_id(db, job.workflow_run_id),
+            resource_type="workflow_run",
+            resource_id=job.workflow_run_id,
+            context={
+                "job_id": str(job.id),
+                "reason": "stale_running",
+                "failure_count": job.failure_count,
+                "error_code": job.error_code,
+            },
+        )
 
     queued_jobs = list(
         db.scalars(
@@ -584,9 +627,24 @@ def recover_stale_investigation_jobs(
         job.error_code = None
         job.error_message = None
         tasks.append(InvestigationTask(run_id=job.workflow_run_id, task_id=task_id, force=False))
+        record_audit(
+            db,
+            action="investigation.requeued",
+            organization_id=_run_organization_id(db, job.workflow_run_id),
+            resource_type="workflow_run",
+            resource_id=job.workflow_run_id,
+            context={"job_id": str(job.id), "reason": "stale_queued"},
+        )
 
     db.flush()
     return RecoveryPlan(failed=failed, requeued=tuple(tasks))
+
+
+def _run_organization_id(db: Session, run_id: uuid.UUID) -> uuid.UUID | None:
+    run = db.get(WorkflowRun, run_id)
+    if run is None:
+        return None
+    return run.repository.installation.organization_id
 
 
 def get_job_status(db: Session, run_id: uuid.UUID) -> InvestigationJob | None:

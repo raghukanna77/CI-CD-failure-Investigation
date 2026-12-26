@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings
 from app.core.exceptions import ConflictError
 from app.models import (
+    AuditLog,
     InvestigationJob,
     InvestigationReport,
     InvestigationStatus,
@@ -893,3 +894,44 @@ def test_recover_task_records_queue_unavailable_when_no_dispatcher(
         assert job.status is InvestigationStatus.QUEUED
         assert job.task_id is None
         assert job.error_code == QUEUE_UNAVAILABLE_CODE
+
+
+def test_worker_completion_records_system_audit_event(
+    db_factory: sessionmaker[Session], world: JobWorld, settings: Settings
+) -> None:
+    storage = build_log_storage(settings)
+    t0 = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+    with db_factory() as db:
+        enqueue_investigation(
+            db,
+            run=_get_run(db, world),
+            settings=settings,
+            now=t0,
+            task_id_factory=lambda: "task-audit",
+        )
+        db.commit()
+
+    result = execute_investigation_job(
+        session_factory=db_factory,
+        storage=storage,
+        settings=settings,
+        run_id=world.run_id,
+        force=False,
+        task_id="task-audit",
+        now=t0 + timedelta(seconds=10),
+    )
+    assert result.outcome == "completed"
+
+    with db_factory() as db:
+        run = _get_run(db, world)
+        expected_org_id = run.repository.installation.organization_id
+        row = db.scalar(select(AuditLog).where(AuditLog.action == "investigation.completed"))
+        assert row is not None
+        assert row.organization_id == expected_org_id
+        assert row.actor_user_id is None
+        assert row.resource_type == "workflow_run"
+        assert row.resource_id == str(world.run_id)
+        assert row.context is not None
+        assert row.context["job_id"]
+        assert row.context["report_id"]
+        assert row.context["engine_version"]

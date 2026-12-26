@@ -118,6 +118,7 @@ internal details are never returned.
 | 413 | `log_too_large` | Downloaded GitHub log exceeds `LOG_MAX_BYTES` |
 | 415 | `unsupported_media_type` | Webhook body is not JSON |
 | 422 | `validation_error` | Pydantic request validation failed (path/query/body) |
+| 429 | `rate_limited` | Too many requests in the current window; honour `Retry-After` |
 | 500 | `internal_error` | Unexpected server error (details logged server-side only) |
 | 502 | `upstream_error` | GitHub or another upstream returned an invalid response |
 | 503 | `upstream_rate_limited` | Upstream rate limit reached; retry later |
@@ -133,8 +134,33 @@ Common limits and defaults: `MAX_REQUEST_BODY_BYTES=1000000` (1 MB request
 body cap, enforced for chunked bodies too), `WEBHOOK_MAX_BODY_BYTES=1000000`,
 `LOG_MAX_BYTES=20000000`, `LOG_RESPONSE_MAX_BYTES=1000000`,
 `LOG_MAX_LINES=200000`, run list `limit` 1-100 (default 20), `conclusion`
-filter max 32 chars. Rate limiting is **not implemented yet** (planned Phase
-15); do not expose the API to untrusted traffic without an edge limit.
+filter max 32 chars.
+
+### Rate limiting
+
+`RateLimitMiddleware` applies fixed-window limits per client and bucket and
+returns `429 rate_limited` with `Retry-After`, `X-RateLimit-Limit` and
+`X-RateLimit-Remaining: 0` (security headers, request id and CORS headers are
+still present). Defaults per 60 s (`RATE_LIMIT_WINDOW_SECONDS`):
+
+| Bucket | Scope | Env var | Default |
+|---|---|---|---|
+| `auth` | All `/api/v1/auth/*` endpoints | `RATE_LIMIT_AUTH_REQUESTS` | 30 |
+| `mutation` | `POST`/`PUT`/`PATCH`/`DELETE` under `/api/v1` (excluding webhook) | `RATE_LIMIT_MUTATION_REQUESTS` | 120 |
+| `read` | `GET`/`HEAD`/`OPTIONS` under `/api/v1` | `RATE_LIMIT_READ_REQUESTS` | 600 |
+| `webhook` | `POST /api/v1/webhooks/github` | `RATE_LIMIT_WEBHOOK_REQUESTS` | 120 |
+
+All buckets are keyed by the resolved client IP (session-cookie-derived keys
+would let a client mint unlimited buckets by rotating arbitrary cookie values;
+clients behind the same NAT therefore share a limit). Identities are
+HMAC/SHA-256 digests with `RATE_LIMIT_KEY_PREFIX`; raw IPs are never used as
+limiter keys. `X-Forwarded-For` is ignored unless
+`RATE_LIMIT_TRUSTED_PROXY_HOPS` is set to the exact number of trusted proxies
+in front of the API. Redis (`REDIS_URL`) backs shared counters in production;
+local/test runs use a bounded in-process limiter, and a backend error logs a
+warning and falls back in-process. Set `RATE_LIMIT_ENABLED=false` only in
+local development (`ENVIRONMENT=production` rejects it). Limits are per
+client/worker, not a substitute for an edge DDoS/WAF control.
 
 ## Endpoints
 
@@ -187,6 +213,16 @@ filter max 32 chars. Rate limiting is **not implemented yet** (planned Phase
 | `GET` | `/api/v1/organizations/{organization_id}/members` | viewer | `200 list[MemberOut]` | `{user_id, login, name, role}` |
 | `PATCH` | `/api/v1/organizations/{organization_id}/members/{user_id}` | admin | `200 MemberOut` | Body `{"role": "viewer"\|"developer"\|"admin"\|"owner"}` (`extra="forbid"`). Admin cannot manage admins/owners or grant admin/owner; last owner protected (`409`) |
 | `DELETE` | `/api/v1/organizations/{organization_id}/members/{user_id}` | admin | `204` | Same role and last-owner rules; `404` if not a member |
+| `GET` | `/api/v1/organizations/{organization_id}/audit-logs` | admin | `200 list[AuditLogOut]` | Newest-first append-only audit events for the organisation; query `limit` 1-100 (default 50) |
+
+`AuditLogOut`: `id`, `action`, `resource_type`, `resource_id`,
+`actor_user_id`, `actor_login`, `ip_address`, `user_agent`, `context`,
+`created_at`. Recorded actions include `auth.login`, `auth.logout`
+(organisation-less, so not shown by this endpoint), membership role/removal,
+repository monitoring, GitHub installation lifecycle, workflow sync/log
+fetches and reads, and investigation queue/complete/fail/requeue transitions.
+`context` contains only bounded identifiers/enums/booleans, never raw logs,
+session cookies, OAuth tokens or secrets.
 
 ### Repositories
 

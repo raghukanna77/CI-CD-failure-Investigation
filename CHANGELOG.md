@@ -220,8 +220,18 @@ versioning follows [Semantic Versioning](https://semver.org/).
   token is derived from the session and `SECRET_KEY`, kept only in frontend
   module memory, and never in browser storage. Frontend renders all log,
   evidence and report content as escaped text and allowlists external URLs.
-- **Open:** rate limiting, CI scanning, static-hosting CSP/security headers and
-  container images; tracked in `docs/security/THREAT_MODEL.md`.
+- Fixed-window per-IP rate limiting on auth/webhook/mutation/read API buckets
+  (`429 rate_limited` + `Retry-After`), Redis-backed when `REDIS_URL` is set
+  with bounded in-process fallback; spoofable `X-Forwarded-For` ignored unless
+  `RATE_LIMIT_TRUSTED_PROXY_HOPS` is set; production rejects disabled limits.
+- Append-only audit events with bounded sanitised context and actor/IP
+  attribution for auth, membership, repository, GitHub installation, workflow/
+  log and investigation transitions, plus an admin-only tenant-scoped read
+  endpoint.
+- **Open:** edge/WAF DDoS protection, per-tenant task quotas, audit-log
+  retention/purge and DB-level append-only grants, CI scanning, static-hosting
+  CSP/security headers and container images; tracked in
+  `docs/security/THREAT_MODEL.md`.
 
 ### Known limitations
 
@@ -239,7 +249,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
   bounded to metadata and signal-kind deltas, no semantic log similarity).
 - Webhook metadata ingestion remains synchronous; investigation tasks are
   published after commit when Celery is enabled and the repository is
-  monitored. Rate limiting is still pending (Phase 15).
+  monitored. Per-IP rate limits are implemented (Phase 15); no edge/WAF layer
+  or per-tenant task quotas yet.
+- Audit logs are append-only by application behaviour with no automated
+  retention/purge or DB-level append-only grant yet; audit rows can include
+  resolved client IP and User-Agent, visible only to organisation admins/
+  owners via the tenant-scoped read endpoint (organisation-less login/logout
+  events are not shown there).
 - S3 storage is verified with a fake client only; live object-storage testing
   and deployment wiring arrive in Phase 17. Expired-log purge runs on the
   Celery Beat schedule (or via the service function).
@@ -247,3 +263,44 @@ versioning follows [Semantic Versioning](https://semver.org/).
   (missing-run task); full GitHub -> webhook -> worker -> report has not been
   run without real GitHub credentials. No dedicated worker/beat containers
   yet (Phase 17).
+
+### Phase 15 - security hardening (rate limiting and audit logging)
+
+- Fixed-window rate limiting (`RateLimitMiddleware`) for auth endpoints,
+  GitHub webhooks, and mutating/read API requests under `/api/v1`; returns
+  `429 rate_limited` with `Retry-After`, `X-RateLimit-Limit` and
+  `X-RateLimit-Remaining: 0` while preserving request id, security and CORS
+  headers. Buckets are keyed by HMAC/SHA-256 digests of the resolved client
+  IP (never raw IPs or session cookies), `X-Forwarded-For` is ignored unless
+  `RATE_LIMIT_TRUSTED_PROXY_HOPS` is configured, and Redis backs shared
+  counters when `REDIS_URL` is set (bounded in-process fallback for local/test
+  and on backend errors; production rejects disabled limiting).
+- Append-only audit logging via `app/services/audit.py` with bounded,
+  sanitised context and proxy-aware IP/User-Agent attribution. Events cover
+  login/logout, membership role changes/removals, repository monitoring
+  updates, GitHub installation flow/link/sync/unlink, workflow sync/log
+  fetch/read/analysis, and investigation inline/queued/completed/failed/
+  requeued transitions (worker/recovery as system events). Rows commit
+  atomically with the action they describe and never contain raw logs,
+  session cookies, OAuth tokens or secrets.
+- Tenant-scoped admin audit read endpoint
+  `GET /api/v1/organizations/{organization_id}/audit-logs` (newest first,
+  `limit` 1-100, viewer/developer `403`, cross-tenant `404`; organisation-less
+  auth events are not listed).
+- Configuration: `RATE_LIMIT_ENABLED`, `RATE_LIMIT_WINDOW_SECONDS`,
+  `RATE_LIMIT_AUTH_REQUESTS`, `RATE_LIMIT_MUTATION_REQUESTS`,
+  `RATE_LIMIT_READ_REQUESTS`, `RATE_LIMIT_WEBHOOK_REQUESTS`,
+  `RATE_LIMIT_TRUSTED_PROXY_HOPS`, `RATE_LIMIT_KEY_PREFIX` documented in
+  `.env.example`; production validation requires limiting enabled and a valid
+  prefix.
+- API reference/OpenAPI snapshot updated (29 paths) with `429 rate_limited`,
+  rate-limit buckets/headers and the audit endpoint.
+- Security docs updated: threat model v1.11 (T01/T07/T15 now implemented with
+  residual risks; T08/T09/T13 notes; remaining gaps such as audit retention,
+  DB-level append-only grants, per-tenant quotas and edge/WAF) and security
+  architecture v1.10 (new rate limiting and audit sections, tests and gaps).
+- Tests added: `tests/unit/test_rate_limit.py`, `tests/unit/test_audit.py`,
+  `tests/integration/test_rate_limit_middleware.py`,
+  `tests/integration/test_audit_api.py`, worker audit assertion in
+  `tests/integration/test_orchestration_jobs.py`, config/OpenAPI doc checks.
+- No database migration required (`audit_logs` existed since Phase 2).

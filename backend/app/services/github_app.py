@@ -38,6 +38,7 @@ from app.repositories.github_installations import (
 )
 from app.security.crypto import decrypt_secret
 from app.security.tokens import generate_token, hash_token, tokens_match
+from app.services.audit import record_audit
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +59,13 @@ def build_install_url(settings: Settings, state: str) -> str:
 
 
 def start_installation_flow(
-    db: Session, *, settings: Settings, user: User, organization_id: uuid.UUID
+    db: Session,
+    *,
+    settings: Settings,
+    user: User,
+    organization_id: uuid.UUID,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
 ) -> tuple[str, str]:
     """Create a single-use, user+org-bound state row and return the install URL."""
     state = generate_token()
@@ -69,6 +76,16 @@ def start_installation_flow(
         redirect_uri=settings.github_oauth_redirect_uri,
         user_id=user.id,
         organization_id=organization_id,
+    )
+    record_audit(
+        db,
+        action="github.installation_flow_started",
+        organization_id=organization_id,
+        actor_user_id=user.id,
+        resource_type="organization",
+        resource_id=organization_id,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
     db.commit()
     return build_install_url(settings, state), state
@@ -102,6 +119,8 @@ def complete_installation_setup(
     state_cookie: str | None,
     installation_id: int | None,
     setup_action: str | None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
 ) -> GithubInstallation:
     if not state or not state_cookie or not tokens_match(state, state_cookie):
         raise BadRequestError("Invalid installation state.")
@@ -128,6 +147,10 @@ def complete_installation_setup(
         client=client,
         organization_id=state_row.organization_id,
         installation_id=installation_id,
+        actor_user_id=user.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        audit_action="github.installation_linked",
     )
 
 
@@ -137,6 +160,10 @@ def sync_installation(
     client: GitHubAppClient,
     organization_id: uuid.UUID,
     installation_id: int,
+    actor_user_id: uuid.UUID | None = None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+    audit_action: str | None = None,
 ) -> GithubInstallation:
     """Create or refresh an installation and its repositories from GitHub."""
     existing = get_installation_by_github_id(db, installation_id)
@@ -147,6 +174,7 @@ def sync_installation(
     account_type = (
         AccountType.USER if info.account_type.lower() == "user" else AccountType.ORGANIZATION
     )
+    repository_count = 0
 
     if existing is None:
         installation = GithubInstallation(
@@ -175,8 +203,24 @@ def sync_installation(
         except UpstreamServiceError:
             db.rollback()
             raise
+        repository_count = len(repositories)
         _upsert_repositories(db, installation, repositories)
 
+    if audit_action:
+        record_audit(
+            db,
+            action=audit_action,
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            resource_type="github_installation",
+            resource_id=installation_id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            context={
+                "repositories": repository_count,
+                "suspended": info.suspended_at is not None,
+            },
+        )
     db.commit()
     db.refresh(installation)
     logger.info(
@@ -234,6 +278,8 @@ def resync_installation(
     session_row: UserSession,
     organization_id: uuid.UUID,
     installation_id: int,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
 ) -> GithubInstallation:
     existing = get_installation_for_org(db, organization_id, installation_id)
     if existing is None:
@@ -243,13 +289,38 @@ def resync_installation(
         client, user_token=user_token, installation_id=installation_id
     )
     return sync_installation(
-        db, client=client, organization_id=organization_id, installation_id=installation_id
+        db,
+        client=client,
+        organization_id=organization_id,
+        installation_id=installation_id,
+        actor_user_id=user.id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        audit_action="github.installation_synced",
     )
 
 
-def unlink_installation(db: Session, *, organization_id: uuid.UUID, installation_id: int) -> None:
+def unlink_installation(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    installation_id: int,
+    actor_user_id: uuid.UUID | None = None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> None:
     installation = get_installation_for_org(db, organization_id, installation_id)
     if installation is None:
         raise NotFoundError("GitHub installation not found.")
+    record_audit(
+        db,
+        action="github.installation_unlinked",
+        organization_id=organization_id,
+        actor_user_id=actor_user_id,
+        resource_type="github_installation",
+        resource_id=installation_id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
     db.delete(installation)
     db.commit()
