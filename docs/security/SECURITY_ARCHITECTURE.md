@@ -1,12 +1,12 @@
 # Security architecture
 
-- **Version:** 1.8
-- **Date:** 2026-12-23
-- **Scope:** controls implemented through Phase 12 (backend workflow/log
+- **Version:** 1.9
+- **Date:** 2026-12-26
+- **Scope:** controls implemented through Phase 14 (backend workflow/log
   retrieval, redaction, storage, deterministic parsing, classification,
   historical comparison, evidence/hypotheses, Celery/Redis orchestration, plus
-  the React frontend and CSRF protection). Planned controls are labelled
-  **Planned**.
+  the React frontend, CSRF protection and Playwright browser E2E on an isolated
+  seeded stack). Planned controls are labelled **Planned**.
 - **Companion documents:** `THREAT_MODEL.md`, `SKILLS.md`.
 
 ## 1. Authentication model
@@ -623,6 +623,16 @@ policy, and cannot be forged without `SECRET_KEY`. See
   `src/App.test.tsx` (login entry, CSRF header on monitoring toggle, viewer
   controls disabled, queue-to-inline fallback, report/log rendering with
   escaped `<script>`, log analysis and stored-log viewing, viewer report view).
+- Browser E2E: `frontend/e2e/app.spec.ts` (`npm run test:e2e`) runs real
+  Chromium against an isolated stack (database `cifi_e2e`, uvicorn in Celery
+  mode, a real Celery worker on an isolated Redis queue, Vite). It verifies
+  the unauthenticated redirect to `/login`, CSRF-protected monitoring toggle,
+  report/comparison/log rendering, hostile `<script>`/`<img onerror>` log
+  markup kept as literal text with no script execution, queued investigation
+  completed by the real worker, viewer read-only controls, sign-out and empty
+  `localStorage`/`sessionStorage`. Tests authenticate with seeded server-side
+  sessions only (no production bypass) and never call live GitHub. Production
+  static-hosting CSP/headers remain **Planned** (Phase 17).
 
 ## 3. Transport and HTTP hardening (implemented)
 
@@ -679,4 +689,6 @@ npm run lint
 npm test
 npm run build
 npm audit --audit-level=high
+# Requires Compose PostgreSQL/Redis and Playwright Chromium:
+npm run test:e2e
 ```

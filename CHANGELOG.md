@@ -165,6 +165,21 @@ versioning follows [Semantic Versioning](https://semver.org/).
   reference, operation IDs are unique with summaries and known tags, redirect
   endpoints document `302`, and key contract topics remain documented.
 
+- Playwright browser E2E suite (Phase 14): `frontend/e2e/app.spec.ts` with
+  `frontend/playwright.config.ts`, `frontend/e2e/run-e2e.mjs` isolated-stack
+  orchestrator, `frontend/tsconfig.e2e.json`, and
+  `backend/scripts/seed_e2e.py` seeder. The runner creates/migrates/seeds a
+  dedicated `cifi_e2e` database (refusing names not ending in `_e2e`/`_test`)
+  using the real deterministic engine, starts uvicorn in Celery mode, a real
+  Celery worker on an isolated queue, and Vite, then runs Chromium specs using
+  seeded server-side sessions (no production auth bypass). Covers
+  unauthenticated redirect, CSRF-protected monitoring toggle, run list filter,
+  report/comparison/log rendering, hostile log markup kept as literal text and
+  no script execution, queued investigation driven to completion by the real
+  worker, viewer read-only gating, sign-out, and absence of auth data in web
+  storage. Traces/screenshots and diagnostics are retained on failure under
+  gitignored paths; `npm run test:e2e` / `test:e2e:headed` scripts added.
+
 ### Security
 
 - `.env` is git-ignored and created with mode `600`.
@@ -212,9 +227,9 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 - Frontend production static hosting (and its CSP/security headers) is not
   set up yet (Phase 17); local development uses the Vite dev server/proxy.
-  Browser E2E tests arrive in Phase 14. Background workers require Redis and
-  separate Celery worker/beat processes once `ORCHESTRATION_BACKEND=celery` is
-  enabled.
+  Playwright E2E covers the local seeded stack (no live GitHub OAuth/App);
+  background workers require Redis and separate Celery worker/beat processes
+  once `ORCHESTRATION_BACKEND=celery` is enabled.
 - Parsed log signals are computed on demand; bounded redacted evidence
   excerpts are persisted in `evidence_items` and share the report/run
   lifecycle.

@@ -1114,12 +1114,105 @@ frontend (unchanged, re-verified):
 - Rate limiting (Phase 15), observability (Phase 16), deployment (Phase 17),
   Playwright E2E (Phase 14) and CI (Phase 18) remain.
 
+## Phase 14 - Playwright browser E2E (complete)
+
+### Why / what / how
+
+- **Why a real browser suite on top of Vitest:** component tests mock the
+  `fetch` boundary; they cannot prove the Vite proxy, cookie handling, CSRF
+  middleware, React rendering in Chromium and the real PostgreSQL + Celery
+  worker path work together. Playwright exercises the actual browser against a
+  real local stack.
+- **Isolation without a production bypass:** the runner uses a dedicated
+  PostgreSQL database (`cifi_e2e`, suffix `_e2e`/`_test` enforced), an isolated
+  Redis queue and dedicated ports. Tests authenticate by setting the ordinary
+  `cifi_session` cookie from seeded server-side session tokens written only to
+  a gitignored mode-`600` fixture file; there is no token-injection endpoint or
+  production auth bypass, and tests never call GitHub.
+- **Determinism:** `backend/scripts/seed_e2e.py` creates/migrates/truncates the
+  E2E database and seeds an organisation, membership, repository and three runs
+  (baseline success, failure with a pre-generated deterministic report and
+  stored log, and failure queued for a real worker investigation) using the
+  real deterministic engine.
+- **Failure diagnostics:** Playwright keeps traces/screenshots under gitignored
+  `frontend/test-results/`; service logs stay under gitignored
+  `frontend/e2e/.tmp/` on failure and are removed on success.
+
+### Implemented
+
+- `backend/scripts/seed_e2e.py`: isolated E2E database selection/validation,
+  schema migration, deterministic fixture seeding (developer and viewer
+  sessions, `acme/api`, baseline/report/queued runs, redacted stored log
+  containing literal `<script>`/`<img onerror>` markup, pre-existing report
+  with classification/evidence/historical comparison), gitignored fixture
+  output.
+- `frontend/e2e/run-e2e.mjs`: loads project `.env` without printing secrets,
+  checks Redis reachability and occupied ports, seeds the database, starts
+  uvicorn in Celery mode, a real Celery worker (`--pool=solo` on an isolated
+  queue) and Vite, waits for readiness, runs Playwright and terminates every
+  child process.
+- `frontend/playwright.config.ts`, `frontend/tsconfig.e2e.json` and
+  `frontend/e2e/app.spec.ts`: four Chromium specs covering unauthenticated
+  redirect to `/login`, developer repository monitoring toggle with the
+  memory-only CSRF header, run filtering, report/evidence/comparison/log
+  rendering, hostile log markup kept as literal text with no script execution,
+  queued investigation completed by the real Celery worker with status polling,
+  viewer read-only gating, sign-out, and empty `localStorage`/`sessionStorage`.
+- Tooling: `@playwright/test` and `@types/node` dev dependencies, `test:e2e` /
+  `test:e2e:headed` scripts, `typecheck` includes the E2E tsconfig, Vitest
+  excludes `e2e/**`, ESLint ignores generated E2E artifacts and configures
+  Node/browser globals for E2E files, `.gitignore` covers
+  `frontend/e2e/.tmp/`, `frontend/test-results/` and
+  `frontend/playwright-report/`.
+
+### Verification (actually run)
+
+```text
+backend (with .env sourced and TEST_DATABASE_URL -> cifi_test):
+  uv run ruff format --check app tests scripts   128 files already formatted
+  uv run ruff check app tests scripts            All checks passed!
+  uv run mypy app                                Success: no issues found in 87 source files
+  uv run pytest -o addopts="" -q                 459 passed, 1 warning in 30.61s
+                                                 (known Starlette httpx deprecation warning)
+  uv run alembic check                           No new upgrade operations detected.
+  uv run --with pip-audit pip-audit              No known vulnerabilities found
+  uvx bandit -q -r app                           clean
+
+frontend:
+  npm run typecheck                              clean (app + E2E tsconfig)
+  npm run lint                                   clean
+  npm test                                       3 files, 12 tests passed in 1.21s
+  npm run build                                  succeeded (45 modules; JS 307.36 kB, CSS 14.85 kB)
+  npm audit --audit-level=high                   found 0 vulnerabilities
+  npm run test:e2e                               4 passed (6.7s)
+    ✓ unauthenticated visitors are sent to the GitHub login entry point
+    ✓ developer monitors, reads a run report and hostile log text stays text
+    ✓ developer queues an investigation completed by a real Celery worker
+    ✓ viewer sees read-only controls, can read a report and can sign out
+```
+
+### Not done in Phase 14 (tracked)
+
+- No live GitHub OAuth/App flows in the browser (credentials unavailable);
+  specs never call GitHub. OAuth/App behavior remains covered by backend
+  integration tests with injected HTTP transports.
+- E2E runs against the Vite dev server, not production static hosting/CSP
+  (Phase 17).
+- E2E is not wired into CI yet (Phase 18) and requires local Docker Compose
+  PostgreSQL/Redis plus installed Chromium.
+- Chromium only, single worker, serial specs; no cross-browser/mobile matrix.
+- The queued-run fixture is seeded directly in PostgreSQL (real worker and
+  broker path verified); live GitHub webhook -> worker -> report is still not
+  exercised end to end.
+- Rate limiting (Phase 15), observability (Phase 16), deployment (Phase 17)
+  and CI (Phase 18) remain.
+
 ## Security integration
 
 ### Threat model
 
 `docs/security/THREAT_MODEL.md`: 22 threats, 9 trust boundaries, risk register
-(v1.9, through Phase 12).
+(v1.10, through Phase 14).
 Implemented controls: T01 (forged webhook), T02 (login CSRF/state), T03
 (session security), T04 (webhook replay), T05 (mass assignment), T06
 (backend ANSI/control stripping, bounded evidence, React text rendering and
@@ -1170,8 +1263,9 @@ found 0 vulnerabilities
 5. `pytest` collection of DB tests requires `TEST_DATABASE_URL`; without it
    those tests are skipped (by design).
 6. The frontend requires Node 24/npm 11 locally; production static hosting and
-   its CSP/security headers are not configured until Phase 17. Browser E2E
-   tests arrive in Phase 14.
+   its CSP/security headers are not configured until Phase 17. Playwright E2E
+   runs locally with `npm run test:e2e` (requires Compose PostgreSQL/Redis and
+   Playwright Chromium).
 
 ## Technical debt
 
@@ -1190,10 +1284,10 @@ found 0 vulnerabilities
 | Optional LLM explanation adapter not built | Deterministic engine is fully functional; no LLM dependency/credential needed | Opt-in future |
 | Historical comparison parses baseline logs within a worker attempt | Bounded to 3 baselines x 50 jobs x 20 logs; subject to task soft/hard time limits | Continuous, documented |
 | Inline synchronous investigate endpoint remains | Manual fallback for local development; production requires `ORCHESTRATION_BACKEND=celery` | Continuous, documented |
-| Real worker end-to-end tested with missing-run smoke task only | Integration tests use eager/fake dispatcher against real PostgreSQL; real broker path verified for publish/consume/execute safely | Phase 17 staging |
+| Live GitHub webhook -> worker -> report not run end to end | Integration tests use fake HTTP transports; Playwright E2E verifies a seeded queued investigation completed by a real Celery worker on isolated Redis | Phase 17 staging |
 | No audit events/actor attribution for investigation transitions | Durable job state machine and reports exist; audit log table not yet written by these routes | Phase 15 |
 | Local log storage is not shared across hosts | Single-process dev only; production uses S3 | Phase 17 |
-| Frontend tests use mocked fetch; no browser E2E yet | Component/client tests cover key flows; Playwright E2E is scheduled next | Phase 14 |
+| Browser E2E not yet wired into CI | Playwright suite passes locally against an isolated seeded stack; CI workflow arrives in Phase 18 | Phase 18 |
 | Frontend served only by Vite dev/preview locally | Production static hosting with CSP/security headers belongs to deployment wiring | Phase 17 |
 | API reference JSON examples are hand-written | OpenAPI snapshot and schema/path drift tests guard routes; examples mirror tested responses but are not separately schema-validated | Continuous |
 | No live GitHub execution of every curl example | OAuth/App credentials unavailable locally; routes/schemas are covered by integration tests with fakes | Staging |
@@ -1219,16 +1313,12 @@ found 0 vulnerabilities
 
 ## Next implementation task
 
-**Phase 14 - Testing / Playwright E2E**:
+**Phase 15 - Security hardening**:
 
-1. Add Playwright browser E2E tests against a real running frontend + backend
-   (real PostgreSQL, test Redis as needed), covering unauthenticated redirect,
-   authenticated dashboard navigation, repository monitoring toggle with CSRF,
-   run list/detail and log viewing, queued investigation → report, role-gated
-   controls and safe rendering of hostile log/evidence text.
-2. Provide a deterministic test-auth/data setup strategy that does not require
-   live GitHub credentials (for example seeded sessions/repositories/fixtures
-   through test-only helpers, never production bypasses) and document it.
-3. Add Playwright config/scripts, screenshots/traces on failure, and wire the
-   suite into the quality gates/CI plan; update README, DEVELOPMENT_PROGRESS,
-   CHANGELOG and security docs with actual results and limitations.
+1. Add Redis-backed rate limiting for authentication, webhook and mutating API
+   endpoints, with bounded keys, proxy-aware client identification and tests.
+2. Add audit events/actor attribution for security-sensitive and investigation
+   transitions (who triggered/retried/read what), with tenant-scoped queries.
+3. Re-review secret handling, retention/redaction of stored evidence, headers
+   and abuse limits; update threat model, security architecture and tests with
+   actual results and clearly labelled remaining gaps.

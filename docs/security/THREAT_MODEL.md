@@ -1,9 +1,9 @@
 # Threat model
 
-- **Version:** 1.9
-- **Date:** 2026-12-23
-- **Scope:** `ci-failure-investigator` repository, implementation through Phase 12
-  and the planned Phase 13-17 architecture.
+- **Version:** 1.10
+- **Date:** 2026-12-26
+- **Scope:** `ci-failure-investigator` repository, implementation through Phase 14
+  and the planned Phase 15-17 architecture.
 - **Method:** repository-grounded STRIDE, following the workflow of the
   `security-threat-model` skill (OpenAI). Every claim about current behaviour is
   anchored to a file in this repository. Controls that do not exist are marked
@@ -11,7 +11,7 @@
 
 ## 1. System model
 
-### Implemented today (through Phase 12)
+### Implemented today (through Phase 14)
 
 ```
 Developer ──HTTPS/HTTP──> React SPA (Vite dev server in development)
@@ -250,8 +250,13 @@ Planned / Accepted.
   `frontend/src/App.test.tsx` (a log/evidence message containing
   `<script>alert(1)</script>` is rendered as text and no `<script>` element is
   created), `frontend/src/lib/security.test.ts` (javascript/http/host-spoofed
-  URLs rejected). Static-hosting CSP and security headers for the built SPA
-  remain **Planned** (Phase 17).
+  URLs rejected). **Phase 14 browser E2E:** `frontend/e2e/app.spec.ts` runs
+  Chromium against an isolated seeded stack and verifies a stored log
+  containing literal `<script>window.__xss = true</script>` and
+  `<img src=x onerror="window.__xss = true">` is rendered as visible text with
+  no script/img element created and no `window.__xss` side effect; it also
+  checks auth/CSRF data is absent from browser storage. Static-hosting CSP and
+  security headers for the built SPA remain **Planned** (Phase 17).
 
 ### T07 — No audit trail for investigations (Repudiation) — Medium
 

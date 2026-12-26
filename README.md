@@ -5,17 +5,17 @@ failed GitHub Actions runs, retrieves and normalises CI logs, extracts evidence,
 compares failed runs with earlier successful ones, and produces an explainable
 diagnosis instead of a single guessed root cause.
 
-> **Status: Phases 0-13 complete.** Backend foundation, database schema, GitHub
+> **Status: Phases 0-14 complete.** Backend foundation, database schema, GitHub
 > OAuth sessions/RBAC, GitHub App integration, webhook ingestion, workflow
 > run/job retrieval with redacted log storage, deterministic log parsing,
 > failure classification, historical comparison, evidence and root-cause
 > hypotheses, Celery/Redis investigation orchestration with durable jobs,
 > retries, recovery and scheduled log purge, the React/TypeScript frontend with
-> CSRF protection, and the API reference with a committed OpenAPI snapshot are
-> implemented and tested. Browser E2E tests (Phase 14), security hardening such
-> as rate limiting (Phase 15), observability (Phase 16) and deployment wiring
-> (Phase 17) are not implemented yet. See
-> [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
+> CSRF protection, the API reference with a committed OpenAPI snapshot, and a
+> Playwright browser E2E suite against an isolated seeded stack are implemented
+> and tested. Security hardening such as rate limiting (Phase 15),
+> observability (Phase 16) and deployment wiring (Phase 17) are not implemented
+> yet. See [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md).
 
 ## Technology stack
 
@@ -28,7 +28,7 @@ diagnosis instead of a single guessed root cause.
 | ORM / migrations | SQLAlchemy 2.0, Alembic, psycopg 3 |
 | Background jobs | Celery 5.7 + Redis 7 (broker only; PostgreSQL is source of truth) |
 | Frontend | React 19, TypeScript, React Router 7, Vite 8 |
-| Frontend tests | Vitest, Testing Library, jsdom |
+| Frontend tests | Vitest, Testing Library, jsdom; Playwright browser E2E |
 | Tests | Pytest, HTTPX/TestClient, pytest-cov |
 | Quality | Ruff, mypy, ESLint, TypeScript `tsc --noEmit` |
 | Local infrastructure | Docker Compose |
@@ -60,6 +60,8 @@ ci-failure-investigator/
 │   │   ├── lib/            # formatting, URL allowlists
 │   │   ├── pages/          # login, repos, runs, GitHub, members
 │   │   └── test/           # Vitest setup, fixtures, fetch harness
+│   ├── e2e/                # Playwright specs, isolated-stack runner
+│   ├── playwright.config.ts
 │   ├── .env.example
 │   └── vite.config.ts      # dev proxy /api and /health -> :8000
 ├── docs/                   # architecture, database, API reference, security, ADRs
@@ -270,6 +272,26 @@ npm test
 npm run build
 npm audit --audit-level=high
 ```
+
+Browser E2E (Playwright) runs against a real but isolated local stack:
+PostgreSQL database `cifi_e2e`, FastAPI on `127.0.0.1:8000` in Celery mode, a
+real Celery worker consuming the isolated `cifi-e2e-investigations` queue from
+Redis, and the Vite dev server on `localhost:5173`. The runner seeds the
+database through `backend/scripts/seed_e2e.py`, which refuses any database
+name not ending in `_e2e` or `_test`. Prerequisites: Docker Compose
+PostgreSQL/Redis are running and Chromium is installed once with
+`npx playwright install chromium`.
+
+```bash
+cd frontend
+npm run test:e2e          # exits non-zero if any spec fails; logs/traces kept on failure
+npm run test:e2e:headed   # same, visible browser
+```
+
+E2E tests use pre-seeded, server-side test sessions written to the gitignored
+`frontend/e2e/.tmp/fixtures.json`; there is no production auth bypass, and
+tests never call live GitHub. Traces/screenshots go to `test-results/` and
+diagnostic service logs to `e2e/.tmp/` (both gitignored) on failure.
 
 ## Troubleshooting
 

@@ -30,7 +30,7 @@ Node 24 and npm 11 are used locally. From `frontend/`:
 ```bash
 npm install
 npm run dev        # http://localhost:5173, proxies /api and /health to :8000
-npm run typecheck
+npm run typecheck  # app + Playwright/Node config typecheck
 npm run lint
 npm test
 npm run build      # emits dist/
@@ -67,6 +67,37 @@ production (Phase 17).
 - "Investigate" calls the queue endpoint; if the API reports
   `503 orchestration_not_configured` (inline mode) it falls back to the
   synchronous `/investigation` endpoint so local development stays usable.
-- Early end-to-end browser tests arrive in Phase 14 (Playwright). Component
-  and API-client tests currently use Vitest, jsdom and Testing Library with a
-  mocked `fetch` boundary.
+## End-to-end tests (Playwright)
+
+`npm run test:e2e` (or `npm run test:e2e:headed`) launches the isolated stack
+through `e2e/run-e2e.mjs`:
+
+1. Requires local PostgreSQL 16 and Redis 7 from `docker compose up -d`, the
+   project-root `.env` with `DATABASE_URL`/`REDIS_URL`, and Playwright Chromium
+   (`npx playwright install chromium` once).
+2. Runs `backend/scripts/seed_e2e.py`, which only accepts a database name
+   ending in `_e2e` or `_test` (default `cifi_e2e`), applies migrations,
+   truncates/seeds fixtures with the real deterministic engine, and writes
+   test-only raw session tokens to gitignored `e2e/.tmp/fixtures.json`
+   (mode `600`).
+3. Starts FastAPI/uvicorn on `127.0.0.1:8000` with `ORCHESTRATION_BACKEND=celery`,
+   a real Celery worker (`--pool=solo`) on an isolated queue, and Vite on
+   `localhost:5173`; aborts if those ports are already serving.
+4. Sets the seeded sessions through Playwright's cookie jar
+   (`HttpOnly`, `SameSite=Lax`) — there is no production authentication bypass.
+5. Covers unauthenticated redirect to `/login`, developer monitoring toggle
+   with the memory-only CSRF header, run list/filter and report rendering,
+   historical comparison, log viewing/analysis, hostile log markup rendered as
+   literal text, queued investigation completed by the real worker, viewer
+   read-only controls, sign-out, and checks that auth/CSRF data stays out of
+   web storage.
+6. On success, temp tokens/logs are removed; on failure, diagnostics stay in
+   `e2e/.tmp/`, while Playwright traces/screenshots go to `test-results/`
+   (both gitignored).
+
+Tests never call live GitHub, so OAuth login and real GitHub sync are covered
+by backend integration tests with injected HTTP transports only. The suite does
+not verify production static hosting/CSP (Phase 17) or CI wiring (Phase 18).
+
+Component and API-client tests under `npm test` remain fast Vitest + jsdom +
+Testing Library tests with a mocked `fetch` boundary.

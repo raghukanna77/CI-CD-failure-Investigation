@@ -23,6 +23,9 @@ build/
 # --- Node / frontend (Phase 2) ---
 node_modules/
 frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+frontend/e2e/.tmp/
 npm-debug.log*
 *.tsbuildinfo
 
