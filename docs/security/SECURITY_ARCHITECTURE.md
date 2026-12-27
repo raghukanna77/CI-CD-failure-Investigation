@@ -961,18 +961,22 @@ Implementation assets and the full verified record are in
   minor/patch updates (max 5 open PRs) for `uv` (`/backend`), `npm`
   (`/frontend`), `github-actions` (`/`), `docker` (`/backend`, `/frontend`)
   and `docker-compose` (`/`). No auto-merge.
-- **CodeQL and dependency review (CodeQL verified; dependency review PR run
-  pending):** `.github/workflows/codeql.yml` analyzes `python` and
-  `javascript-typescript` with SHA-pinned CodeQL v4.39.7, `build-mode: none`,
-  and a least-privilege `security-events: write` analysis job; the Security
-  scans job runs pinned `actions/dependency-review-action` v5.0.1 on PRs
-  (`fail-on-severity: high`). Static tests and actionlint pass; remote CodeQL
-  run `51989046835` succeeded for both languages on `99d9ad6`, while dependency
-  review was intentionally skipped on push and needs a real PR run.
+- **CodeQL and dependency review (CodeQL verified; dependency review blocked on
+  repository configuration):** `.github/workflows/codeql.yml` analyzes `python`
+  and `javascript-typescript` with SHA-pinned CodeQL v4.39.7,
+  `build-mode: none`, and a least-privilege `security-events: write` analysis
+  job; the Security scans job runs pinned `actions/dependency-review-action`
+  v5.0.1 on PRs (`fail-on-severity: high`). Static tests and actionlint pass;
+  remote CodeQL runs `51989046835` on `99d9ad6` and `52059732806` on `ed028d5`
+  succeeded for both languages. Dependency review was skipped on push as
+  intended, then ran and failed on recent Dependabot PR runs because the
+  repository's public dependency-graph page reports **Dependency graph is
+  disabled**; the owner must enable Dependency graph and rerun PR CI.
 - **Branch protection / repository settings (Planned):** required status
-  checks on `main`, secret scanning/push protection and Dependabot
-  alert/security-update toggles require repository admin rights not available
-  locally; documented with an example API payload in `docs/ci-cd/README.md`.
+  checks on `main`, Dependency graph, secret scanning/push protection and
+  Dependabot alert/security-update toggles require repository admin rights not
+  available locally; documented with an example API payload in
+  `docs/ci-cd/README.md`.
 - **Continuous deployment (Planned):** no registry push, image signing,
   digest promotion or automated deploy workflow exists; deployment remains
   the manual Compose procedure in `docs/deployment/README.md`.
@@ -1053,7 +1057,7 @@ and remains **Planned**.
 | Frontend hosting | **Implemented Phase 17:** unprivileged nginx static SPA with restrictive CSP/security headers and `/metrics` 404; external TLS terminator not provisioned here | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | **Implemented Phases 17/18 + Phase 23 post-audit:** app containers non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, internal databases, least-privilege runtime DB role, CI Trivy HIGH/CRITICAL scans + CycloneDX SBOM artifacts; PostgreSQL/Redis read-only/tmpfs/cap-drop hardening and digest pinning of Dockerfile/Compose/CI images. **Planned:** image signing/registry publishing, TLS/ACLs to datastores, secret manager, encrypted offsite backups | 17 / 18 / 23 |
-| CI/CD | **Implemented Phase 18 + Phase 23 post-audit:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, digest-pinned base/service images, least-privilege workflow, CodeQL workflow (remote runs successful for both languages) and PR dependency-review step (PR execution pending). **Planned:** branch protection/required checks, secret scanning/push protection, image signing/registry publishing, automated CD | 18 / 23 |
+| CI/CD | **Implemented Phase 18 + Phase 23 post-audit:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, digest-pinned base/service images, least-privilege workflow, CodeQL workflow (remote runs successful for both languages) and PR dependency-review step (blocked because repository Dependency graph is disabled). **Planned:** branch protection/required checks, Dependency graph/security settings, secret scanning/push protection, image signing/registry publishing, automated CD | 18 / 23 |
 
 ## 6. Verification commands
 

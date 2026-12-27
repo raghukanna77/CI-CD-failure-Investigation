@@ -105,13 +105,16 @@ Minor/patch updates are grouped for `uv`, `npm` and `github-actions`; major
 updates open individually. No auto-merge is configured, so every update goes
 through the same CI checks.
 
-**Planned / requires repository settings:** Dependabot alerts and Dependabot
-security updates, secret scanning and push protection must be enabled in
-GitHub repository settings. CodeQL analysis/upload (`.github/workflows/codeql.yml`)
-ran successfully remotely for both languages on `99d9ad6` (run `51989046835`);
-the PR dependency-review action (Security scans job) is configured and was
-correctly skipped on push, but its remote execution still needs observation on
-a real pull request.
+**Planned / requires repository settings:** Dependency graph, Dependabot
+alerts and Dependabot security updates, secret scanning and push protection
+must be enabled in GitHub repository settings. CodeQL analysis/upload
+(`.github/workflows/codeql.yml`) ran successfully remotely for both languages
+on `99d9ad6` (run `51989046835`) and on `ed028d5` (run `52059732806`). The PR
+dependency-review action (Security scans job) is skipped on push as intended,
+but failed on recent Dependabot pull-request runs because the repository's
+public dependency-graph page reports **Dependency graph is disabled**. Enable
+Dependency graph in repository security settings, then rerun PR CI and verify
+that benign PRs pass and high/critical dependency changes are blocked.
 
 ## Branch protection and required checks
 
@@ -292,8 +295,10 @@ above.
   a PR-only dependency-review step (`fail-on-severity: high`, pinned v5.0.1).
   Static workflow/config tests pass and actionlint passes for all workflows;
   remote CI run `51989046889` succeeded for all six jobs and CodeQL run
-  `51989046835` succeeded for both languages on `99d9ad6`; dependency review
-  was skipped on push as intended and awaits a PR run.
+  `51989046835` succeeded for both languages on `99d9ad6` (later HEAD
+  `ed028d5` passed CI `52059732849` and CodeQL `52059732806`); dependency
+  review was skipped on push as intended but failed on recent Dependabot PR
+  runs because **Dependency graph is disabled** in repository settings.
 - Hardened production `postgres`/`redis` containers in
   `docker-compose.prod.yml` with read-only root filesystems, tmpfs mounts,
   `cap_drop: ALL` plus minimum `cap_add`, and `no-new-privileges`; a
