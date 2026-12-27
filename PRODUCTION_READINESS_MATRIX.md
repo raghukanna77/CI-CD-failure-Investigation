@@ -3,8 +3,8 @@
 > **Phase 23 — Milestone 23.1 (initial read-only audit) plus post-audit
 > credential-independent hardening.**
 > Initial audit: 2026-12-26 against repository HEAD `8c4ae03` on `main`;
-> post-audit hardening at `99d9ad6` and its remote verification at `ed028d5`
-> are recorded in the addendum of the audit doc.
+> post-audit hardening at `99d9ad6`, code verification at `ed028d5`, and
+> subsequent docs-only verification records are covered in the audit addendum.
 > This matrix is the row-level classification companion to
 > [docs/production/PHASE_23_INITIAL_AUDIT.md](docs/production/PHASE_23_INITIAL_AUDIT.md).
 > Statuses use only the Phase 23 vocabulary:
@@ -24,15 +24,17 @@ only through the successful remote CI run and existing tests. Live external
 credentials and repository-admin access were unavailable. Post-audit local
 verification raised the backend suite to 564 passing tests and verified the
 hardening changes in remote CI run `51989046889` (all six jobs successful) and
-CodeQL run `51989046835` (both languages successful); latest HEAD `ed028d5`
-also passed CI run `52059732849` (all six jobs) and CodeQL run `52059732806`.
+CodeQL run `51989046835` (both languages successful); code-verification HEAD
+`ed028d5` also passed CI run `52059732849` (all six jobs) and CodeQL run
+`52059732806`, and docs-only verification commit `292fece` passed CI run
+`52060133094` and CodeQL run `52060133098`.
 Dependency-review execution was observed on Dependabot pull-request runs and
 failed because the public repository page reports **Dependency graph is
 disabled**.
 
 | Area | Status | Evidence | Remaining Work | Dependency | Acceptance Criteria |
 |---|---|---|---|---|---|
-| Repository state and version control | VERIFIED COMPLETE | `main...origin/main` clean and aligned at `ed028d5`; 337 tracked files; 27 commits; initial audit was at `8c4ae03`; remote CI run `52059732849` on `ed028d5` completed `success` with all six jobs and CodeQL run `52059732806` succeeded for both languages | None | None | Clean worktree, local and remote HEAD identical, documented green CI on HEAD |
+| Repository state and version control | VERIFIED COMPLETE | `main...origin/main` clean and aligned; code-verification snapshot `ed028d5` (337 tracked files, 27 commits; initial audit at `8c4ae03`) passed CI run `52059732849` with all six jobs and CodeQL run `52059732806`; docs-only follow-up `292fece` also passed CI run `52060133094` and CodeQL run `52060133098` | None | None | Clean worktree, local and remote HEAD identical, documented green CI on HEAD |
 | Architecture structure and documentation | VERIFIED COMPLETE | Inspected modular monolith layout (`backend/app/{api,core,db,models,repositories,schemas,security,services,storage,orchestration}`), worker/SPA split, ADRs and `docs/architecture/overview.md`; backend 94 source files type-checked; docs quality tests pass in the suite | Optional `import-linter` boundary enforcement remains a continuous improvement, not a release requirement | None for current modular monolith | Architecture and module boundaries documented and matched by inspected code; tests/type checks pass |
 | Configuration and secret-safe settings contract | VERIFIED COMPLETE | `.env.example` documents all variables; Pydantic settings validation rejects debug/weak/missing production values, hides inputs in errors and treats secret fields as `SecretStr`; `.env` is ignored and was not read or printed during this audit | None for the code contract | None | Production startup fails closed on missing/weak required values and secrets are redacted from errors/logs |
 | Production environment values and secret injection | CONFIGURATION REQUIRED | Local `.env` exists but is ignored and development-only; no production OAuth/App/webhook/S3/host values are provisioned; `.env.production` baseline is a `0600` host file | Populate owner-controlled `.env.production` or approved secret store with production values for `ENVIRONMENT`, `ORCHESTRATION_BACKEND`, `SECRET_KEY`, DB/Redis passwords, `APP_DB_USER`/`APP_DB_PASSWORD`, `FRONTEND_URL`, `GITHUB_OAUTH_REDIRECT_URI`, OAuth/App/webhook and storage settings; never paste values into chat or commits | Owner-supplied environment values and staging/production host | Production config validates at API/worker startup, no secret appears in logs/process output/committed files |
