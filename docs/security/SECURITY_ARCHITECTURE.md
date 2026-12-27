@@ -961,13 +961,14 @@ Implementation assets and the full verified record are in
   minor/patch updates (max 5 open PRs) for `uv` (`/backend`), `npm`
   (`/frontend`), `github-actions` (`/`), `docker` (`/backend`, `/frontend`)
   and `docker-compose` (`/`). No auto-merge.
-- **CodeQL and dependency review (implemented — remote verification pending):**
-  `.github/workflows/codeql.yml` analyzes `python` and `javascript-typescript`
-  with SHA-pinned CodeQL v4.39.7, `build-mode: none`, and a least-privilege
-  `security-events: write` analysis job; the Security scans job runs pinned
-  `actions/dependency-review-action` v5.0.1 on PRs (`fail-on-severity: high`).
-  Static tests and actionlint pass; remote CodeQL upload and a real PR run are
-  pending repository settings/next push.
+- **CodeQL and dependency review (CodeQL verified; dependency review PR run
+  pending):** `.github/workflows/codeql.yml` analyzes `python` and
+  `javascript-typescript` with SHA-pinned CodeQL v4.39.7, `build-mode: none`,
+  and a least-privilege `security-events: write` analysis job; the Security
+  scans job runs pinned `actions/dependency-review-action` v5.0.1 on PRs
+  (`fail-on-severity: high`). Static tests and actionlint pass; remote CodeQL
+  run `51989046835` succeeded for both languages on `99d9ad6`, while dependency
+  review was intentionally skipped on push and needs a real PR run.
 - **Branch protection / repository settings (Planned):** required status
   checks on `main`, secret scanning/push protection and Dependabot
   alert/security-update toggles require repository admin rights not available
@@ -1052,7 +1053,7 @@ and remains **Planned**.
 | Frontend hosting | **Implemented Phase 17:** unprivileged nginx static SPA with restrictive CSP/security headers and `/metrics` 404; external TLS terminator not provisioned here | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | **Implemented Phases 17/18 + Phase 23 post-audit:** app containers non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, internal databases, least-privilege runtime DB role, CI Trivy HIGH/CRITICAL scans + CycloneDX SBOM artifacts; PostgreSQL/Redis read-only/tmpfs/cap-drop hardening and digest pinning of Dockerfile/Compose/CI images. **Planned:** image signing/registry publishing, TLS/ACLs to datastores, secret manager, encrypted offsite backups | 17 / 18 / 23 |
-| CI/CD | **Implemented Phase 18 + Phase 23 post-audit:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, digest-pinned base/service images, least-privilege workflow, CodeQL workflow and PR dependency-review step (remote verification pending). **Planned:** branch protection/required checks, secret scanning/push protection, image signing/registry publishing, automated CD | 18 / 23 |
+| CI/CD | **Implemented Phase 18 + Phase 23 post-audit:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, digest-pinned base/service images, least-privilege workflow, CodeQL workflow (remote runs successful for both languages) and PR dependency-review step (PR execution pending). **Planned:** branch protection/required checks, secret scanning/push protection, image signing/registry publishing, automated CD | 18 / 23 |
 
 ## 6. Verification commands
 

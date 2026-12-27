@@ -107,10 +107,11 @@ through the same CI checks.
 
 **Planned / requires repository settings:** Dependabot alerts and Dependabot
 security updates, secret scanning and push protection must be enabled in
-GitHub repository settings. CodeQL SARIF uploads (`.github/workflows/codeql.yml`)
-and the PR dependency-review action (Security scans job) are configured in
-workflow code but their remote execution/repository feature settings still
-need verification after the next push/PR.
+GitHub repository settings. CodeQL analysis/upload (`.github/workflows/codeql.yml`)
+ran successfully remotely for both languages on `99d9ad6` (run `51989046835`);
+the PR dependency-review action (Security scans job) is configured and was
+correctly skipped on push, but its remote execution still needs observation on
+a real pull request.
 
 ## Branch protection and required checks
 
@@ -290,7 +291,9 @@ above.
   SHA-pinned CodeQL v4.39.7, least-privilege `security-events: write` job) and
   a PR-only dependency-review step (`fail-on-severity: high`, pinned v5.0.1).
   Static workflow/config tests pass and actionlint passes for all workflows;
-  remote CodeQL/PR execution remains to be observed.
+  remote CI run `51989046889` succeeded for all six jobs and CodeQL run
+  `51989046835` succeeded for both languages on `99d9ad6`; dependency review
+  was skipped on push as intended and awaits a PR run.
 - Hardened production `postgres`/`redis` containers in
   `docker-compose.prod.yml` with read-only root filesystems, tmpfs mounts,
   `cap_drop: ALL` plus minimum `cap_add`, and `no-new-privileges`; a

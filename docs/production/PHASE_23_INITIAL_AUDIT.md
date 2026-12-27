@@ -372,10 +372,12 @@ claims are made.
 | Change | Files | Verification |
 |---|---|---|
 | Pin all application/service base images to immutable digests | `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`, `docker-compose.prod.yml`, `.github/workflows/ci.yml` | Static tests pass; both production images built locally from the pinned digests; actionlint passes |
-| Add PR-only dependency review and CodeQL analysis workflow | `.github/workflows/ci.yml`, `.github/workflows/codeql.yml` | Pinned Actions, least-privilege permissions and PR-only gating guarded by updated `test_ci_config.py`; actionlint passes; remote CodeQL/PR execution pending |
+| Add PR-only dependency review and CodeQL analysis workflow | `.github/workflows/ci.yml`, `.github/workflows/codeql.yml` | Pinned Actions, least-privilege permissions and PR-only gating guarded by updated `test_ci_config.py`; actionlint passes; remote CodeQL run `51989046835` on `99d9ad6` succeeded for both `Analyze (python)` and `Analyze (javascript-typescript)`; dependency review is correctly skipped on push and awaits a real PR run |
 | Harden stateful PostgreSQL and Redis containers | `docker-compose.prod.yml` | `read_only`, tmpfs, `cap_drop: ALL` + minimum `cap_add`, `no-new-privileges`; temporary-env Compose health smoke confirmed PostgreSQL accepting connections and Redis `PONG`, then torn down with `down -v`; static tests updated |
 
-Local verification for this addendum: backend `ruff format --check` (145 files), `ruff check`, `mypy app` (94 files), and `pytest -o addopts="" -q` (**564 passed**, 1 known Starlette/httpx deprecation warning in 33.63s) all pass; actionlint passes for all workflow files; `git diff --check` is clean. These changes are local and not yet pushed or verified in remote CI.
+Local verification for this addendum: backend `ruff format --check` (145 files), `ruff check`, `mypy app` (94 files), and `pytest -o addopts="" -q` (**564 passed**, 1 known Starlette/httpx deprecation warning in 33.63s) all pass; frontend typecheck/lint, 12 Vitest tests and `npm audit --audit-level=high` (0 vulnerabilities) pass; actionlint passes for all workflow files; both production images built locally from the pinned digests; `git diff --check` is clean.
+
+These changes were committed and pushed as `99d9ad6`. Remote verification on that exact HEAD: CI run `51989046889` completed `success` for all six jobs (`Workflow lint`, `Backend checks`, `Frontend checks`, `Security scans`, `Container build and scan`, `Playwright E2E`), with the dependency-review step correctly skipped on push; CodeQL run `51989046835` completed `success` for both language analyses. Dependency-review execution on a pull request remains the only unobserved part of the added CI security configuration.
 
 Required follow-ups remain unchanged in `PRODUCTION_READINESS_MATRIX.md`
 (live GitHub OAuth/App/webhooks/logs, real S3, public TLS/ingress/WAF, secret
