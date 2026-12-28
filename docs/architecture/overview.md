@@ -235,8 +235,12 @@ The workflow is read-only (`permissions: contents: read`), pins all Actions by
 commit SHA and scanner images by digest, disables checkout credential
 persistence and cancels superseded PR runs. `.github/dependabot.yml` covers
 `uv`, npm, GitHub Actions, Docker and Docker Compose manifests weekly.
-Branch protection/required-check enforcement and automated deployment are
-**Planned**; see [docs/ci-cd/README.md](../ci-cd/README.md).
+Branch protection with the six required checks and repository security
+settings are owner-reported configured on `main` (2026-12-27; Dependency graph
+independently corroborated by public `/dependency-graph/sbom` `200`; independent
+verification via admin access and a post-enablement PR CI run pending).
+Automated deployment remains **Planned**; see
+[docs/ci-cd/README.md](../ci-cd/README.md).
 
 
 ## Final integration validation (Phase 19)

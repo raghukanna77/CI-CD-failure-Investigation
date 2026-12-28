@@ -9,6 +9,7 @@ documented in ``docs/deployment/README.md``.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -16,6 +17,20 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 def _read(relative_path: str) -> str:
     return (REPO_ROOT / relative_path).read_text(encoding="utf-8")
+
+
+def _compose_service_sections(compose: str) -> dict[str, str]:
+    """Split ``docker-compose.prod.yml`` into two-space-indented service blocks."""
+    matches = list(re.finditer(r"(?m)^  ([a-z][a-z0-9-]*):\n", compose))
+    sections: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(compose)
+        section = compose[match.start() : end]
+        top_level = re.search(r"(?m)^[a-z][a-z0-9-]*:\n", section[len(match.group(0)) :])
+        if top_level:
+            section = section[: len(match.group(0)) + top_level.start()]
+        sections[match.group(1)] = section
+    return sections
 
 
 def test_backend_image_is_locked_non_root_and_excludes_env_files() -> None:
@@ -126,7 +141,7 @@ def test_prod_compose_uses_least_privilege_runtime_role_and_one_shot_migrations(
     assert "--host postgres" in compose
     assert "ENVIRONMENT: production" in compose
     assert 'RATE_LIMIT_ENABLED: "true"' in compose
-    assert 'RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"' in compose
+    assert 'RATE_LIMIT_TRUSTED_PROXY_HOPS: "2"' in compose
     assert "env_file:\n      - ${APP_ENV_FILE:-.env.production}" in compose
     assert "${APP_ENV_FILE:-.env}\n" not in compose
     # The runtime services must not receive the owner/runtime DB passwords in
@@ -157,6 +172,151 @@ def test_env_example_documents_production_runtime_role() -> None:
     assert "APP_DB_USER=cifi_app" in env_example
     assert "APP_DB_PASSWORD=replace-with-a-runtime-db-password" in env_example
     assert "docker-compose.prod.yml" in env_example
+
+
+def test_prod_compose_mounts_github_app_pem_secret_read_only() -> None:
+    compose = _read("docker-compose.prod.yml")
+    assert "secrets:\n  github_app_private_key:\n" in compose
+    assert "file: ${GITHUB_APP_PRIVATE_KEY_FILE:-/etc/cifi/github_app.pem}" in compose
+    assert "/etc/cifi/github_app.pem" in compose
+    assert "GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github_app.pem" in compose
+    # File-backed Compose secrets are read-only bind mounts; Compose ignores
+    # uid/gid/mode for them, so declarations must not advertise those fields.
+    assert "mode:" not in compose
+    assert "uid:" not in compose
+    assert "gid:" not in compose
+    assert "0444" not in compose
+    assert "Compose ignores" in compose
+    assert "10001:10001" in compose
+    assert "mode 0400" in compose
+
+    sections = _compose_service_sections(compose)
+    mount_block = (
+        "secrets:\n"
+        "      - source: github_app_private_key\n"
+        "        target: /run/secrets/github_app.pem\n"
+    )
+    for service in ("migrate", "api", "worker", "beat"):
+        assert mount_block in sections[service], f"{service} is missing the PEM secret mount"
+        secret_block = sections[service].split("secrets:\n", 1)[1]
+        assert "mode:" not in secret_block
+        assert "uid:" not in secret_block
+        assert "gid:" not in secret_block
+    for service in ("postgres", "redis", "db-init", "frontend"):
+        assert "github_app_private_key" not in sections[service]
+        assert "secrets:" not in sections[service]
+
+
+def test_prod_compose_backend_services_share_verified_non_root_runtime_identity() -> None:
+    dockerfile = _read("backend/Dockerfile")
+    assert "groupadd --gid 10001 cifi" in dockerfile
+    assert "useradd --uid 10001 --gid 10001" in dockerfile
+    assert "USER 10001:10001" in dockerfile
+
+    compose = _read("docker-compose.prod.yml")
+    service_block = compose.split("\nservices:\n", 1)[1].split("\nvolumes:\n", 1)[0]
+    sections = _compose_service_sections(service_block)
+    assert set(sections) == {
+        "postgres",
+        "redis",
+        "migrate",
+        "db-init",
+        "api",
+        "worker",
+        "beat",
+        "frontend",
+    }
+    for service in ("migrate", "api", "worker", "beat"):
+        section = sections[service]
+        assert "user:" not in section
+        assert "entrypoint:" not in section
+        assert "context: ./backend" in section
+        assert "dockerfile: Dockerfile" in section
+    assert 'user: "postgres"' in sections["db-init"]
+
+
+def test_pem_permission_documentation_is_consistent_and_distinguishes_compose_mode() -> None:
+    documents = {
+        "ARM64_STAGING_DEPLOYMENT.md": _read("docs/production/ARM64_STAGING_DEPLOYMENT.md"),
+        "GITHUB_APP_SETUP.md": _read("docs/production/GITHUB_APP_SETUP.md"),
+        "STAGING_SECRETS_CHECKLIST.md": _read("docs/production/STAGING_SECRETS_CHECKLIST.md"),
+        "docs/deployment/README.md": _read("docs/deployment/README.md"),
+        "docs/deployment/RUNBOOK.md": _read("docs/deployment/RUNBOOK.md"),
+    }
+    for name, text in documents.items():
+        lowered = text.lower()
+        assert "10001:10001" in text, f"{name} is missing the verified runtime uid/gid"
+        assert "0400" in text, f"{name} is missing host permission guidance"
+        assert "rootless" in lowered, f"{name} is missing rootless Docker guidance"
+        assert "userns-remap" in lowered or "user-namespace" in lowered, name
+        assert "compose ignores" in lowered or "does not apply" in lowered, name
+        assert "mode" in text, f"{name} is missing Compose mode explanation"
+        assert "0444" not in text, f"{name} still advertises Compose mode 0444"
+        assert "owned by the deployment operator" not in text, name
+
+    combined = "\n".join(documents.values())
+    assert "install -d -o root -g root -m 0700 /etc/cifi" in combined
+    assert "install -o 10001 -g 10001 -m 0400" in combined
+    assert "stat -c '%u:%g %a %n'" in combined
+    assert "GITHUB_APP_ID" in combined
+    assert "zero-byte" in combined
+    assert "does not validate a real GitHub App integration" in combined
+    assert "mapped host" in combined.lower()
+
+    env_example = _read(".env.example")
+    assert "10001:10001" in env_example
+    assert "0400" in env_example
+    assert "Compose ignores" in env_example
+    assert "0444" not in env_example
+    assert "mode:" not in env_example
+
+
+def test_prod_compose_passes_r2_compatibility_settings_with_preserved_defaults() -> None:
+    compose = _read("docker-compose.prod.yml")
+    backend_env = compose.split("x-backend-env: &backend-env\n", 1)[1].split(
+        "\nx-app-database-url:", 1
+    )[0]
+    assert "LOG_S3_SERVER_SIDE_ENCRYPTION: ${LOG_S3_SERVER_SIDE_ENCRYPTION:-true}" in backend_env
+    assert (
+        "AWS_REQUEST_CHECKSUM_CALCULATION: ${AWS_REQUEST_CHECKSUM_CALCULATION:-when_supported}"
+        in backend_env
+    )
+    assert (
+        "AWS_RESPONSE_CHECKSUM_VALIDATION: ${AWS_RESPONSE_CHECKSUM_VALIDATION:-when_supported}"
+        in backend_env
+    )
+    # The application-level default for ordinary AWS S3/MinIO must stay enabled.
+    assert "log_s3_server_side_encryption: bool = True" in _read("backend/app/core/config.py")
+    env_example = _read(".env.example")
+    assert "LOG_S3_SERVER_SIDE_ENCRYPTION=false" in env_example
+    assert "AWS_REQUEST_CHECKSUM_CALCULATION=when_required" in env_example
+    assert "AWS_RESPONSE_CHECKSUM_VALIDATION=when_required" in env_example
+    assert "LOG_S3_ENDPOINT_URL=https://<account-id>.r2.cloudflarestorage.com" in env_example
+    assert "GITHUB_APP_PRIVATE_KEY_FILE=/etc/cifi/github_app.pem" in env_example
+    assert "GITHUB_APP_PRIVATE_KEY_PATH=/run/secrets/github_app.pem" in env_example
+    assert "RATE_LIMIT_TRUSTED_PROXY_HOPS=2" in env_example
+
+
+def test_arm64_staging_deployment_doc_covers_required_sections() -> None:
+    document = _read("docs/production/ARM64_STAGING_DEPLOYMENT.md")
+    for heading in (
+        "Deployment architecture",
+        "Owner-approved constraints",
+        "Existing Compose services and network boundaries",
+        "ARM64 static compatibility evidence",
+        "ARM64 runtime verification limitations",
+        "Trusted proxy-hop configuration",
+        "GitHub App PEM secret mounting",
+        "Caddy and DuckDNS configuration plan",
+        "Cloudflare R2 configuration",
+        "Oracle VM prerequisites",
+        "Host-only secrets and environment-variable contract",
+        "First ARM64 deployment procedure",
+        "Validation checklist",
+        "Backup, rollback and teardown procedures",
+        "Remaining blockers and approval gates",
+    ):
+        assert heading in document
 
 
 def test_deployment_docs_exist_and_label_planned_controls() -> None:

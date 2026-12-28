@@ -86,8 +86,11 @@ def get_github_app_client(settings: SettingsDep) -> GitHubAppClient:
     never logged). A settings change or restart produces a fresh client.
     """
     app_id = settings.github_app_id
+    if app_id is None:
+        # Do not read the mounted PEM path at all when GitHub App is disabled.
+        raise GitHubAppNotConfiguredError()
     private_key = settings.github_private_key_pem
-    if app_id is None or private_key is None:
+    if private_key is None:
         raise GitHubAppNotConfiguredError()
     return _cached_github_app_client(
         app_id,

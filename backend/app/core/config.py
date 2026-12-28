@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -236,8 +239,23 @@ class Settings(BaseSettings):
                 return value
         if self.github_app_private_key_path is not None:
             path = self.github_app_private_key_path
-            if path.is_file():
-                return path.read_text(encoding="utf-8").strip()
+            try:
+                is_file = path.is_file()
+            except OSError:
+                raise ValueError(
+                    "GitHub App private key file is not accessible when GITHUB_APP_ID is set"
+                ) from None
+            if is_file:
+                try:
+                    value = path.read_text(encoding="utf-8").strip()
+                except (OSError, UnicodeDecodeError):
+                    raise ValueError(
+                        "GitHub App private key file is not readable or is not valid UTF-8 "
+                        "when GITHUB_APP_ID is set"
+                    ) from None
+                # An empty/whitespace file (e.g. a non-secret placeholder used
+                # when the GitHub App is disabled) must not satisfy validation.
+                return value or None
         return None
 
     @property
@@ -288,11 +306,25 @@ class Settings(BaseSettings):
                     "SECRET_KEY must be set to at least 32 characters when "
                     "ENVIRONMENT=production or GitHub OAuth is configured"
                 )
-        if self.github_app_id is not None and self.github_private_key_pem is None:
-            raise ValueError(
-                "GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH is required "
-                "when GITHUB_APP_ID is set"
-            )
+        if self.github_app_id is not None:
+            pem = self.github_private_key_pem
+            if pem is None:
+                raise ValueError(
+                    "GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH must provide "
+                    "a non-empty readable PEM private key when GITHUB_APP_ID is set"
+                )
+            try:
+                private_key = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
+            except (ValueError, TypeError, UnsupportedAlgorithm, UnicodeEncodeError):
+                raise ValueError(
+                    "GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH must contain "
+                    "a valid PEM-encoded RSA private key when GITHUB_APP_ID is set"
+                ) from None
+            if not isinstance(private_key, rsa.RSAPrivateKey):
+                raise ValueError(
+                    "GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH must contain "
+                    "a valid PEM-encoded RSA private key when GITHUB_APP_ID is set"
+                )
         if not self.github_api_base_url.startswith(
             ("https://", "http://127.0.0.1", "http://localhost")
         ):

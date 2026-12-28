@@ -95,11 +95,10 @@ GitHub ──HTTPS webhook (HMAC-SHA256)──> /api/v1/webhooks/github
 
 - Optional LLM explanation adapter (evidence-bounded, no tools, must not
   override deterministic analysis).
-- Image signing/attestation / digest pinning / registry publishing (CI
-  scanning and SBOMs are implemented in Phase 18); branch protection and
-  dependency-review/CodeQL SARIF uploads; TLS to PostgreSQL and Redis;
-  Docker/orchestrator secret delivery; hardening of the official
-  PostgreSQL/Redis containers; multi-host deployment.
+- Image signing/attestation and registry publishing (CI scanning, SBOMs,
+  CodeQL SARIF upload and base/service digest pinning are implemented); TLS to
+  PostgreSQL and Redis; secret-manager integration/automatic rotation;
+  multi-host deployment.
 - Automatic audit-log retention/purge and per-tenant task quotas (tracked
   post-Phase-15; audit rows are append-only in the app and have UPDATE/DELETE/
   TRUNCATE revoked for the runtime DB role; the owner role still owns them).
@@ -633,9 +632,10 @@ Planned / Accepted.
   counted) → `413`; webhook cap/signature rejection bounds unauthenticated
   work; Celery mode publishes investigation tasks after commit and
   queue/status endpoints are authenticated with RBAC and bounded queries.
-  Phase 17 Compose configures `RATE_LIMIT_TRUSTED_PROXY_HOPS=1` for the
-  bundled frontend nginx (which appends the observed client address), and
-  documents increasing it only when another trusted proxy is added.
+  Production Compose configures `RATE_LIMIT_TRUSTED_PROXY_HOPS=2` for the
+  approved `Internet → Caddy → nginx → FastAPI` chain (both host Caddy and the
+  bundled frontend nginx append the observed client address), and documents
+  changing it only when the trusted proxy chain changes.
   **Residual risk:** limits are per-IP, so clients behind one NAT share a
   budget; in-process fallback is per worker process; there is no edge/WAF DDoS
   protection yet; API/webhook ingestion still executes bounded synchronous DB
@@ -704,11 +704,18 @@ Planned / Accepted.
   `cryptography` was upgraded to 50.0.2; `pip-audit`, `npm audit`, Bandit and
   Semgrep report clean; Gitleaks full-history scan reports no leaks after a
   narrow test-fixture allowlist; Trivy reports 0 fixable HIGH/CRITICAL
-  findings on both built images; Dependabot is configured. **Gaps:** branch
-  protection/required checks, dependency-review action, CodeQL/secret scanning
-  and push protection are **Planned** (require repository settings/admin);
-  base/service images are not digest-pinned; no image signing/attestation or
-  registry publishing. Remote CI was observed: the first push run caught a
+  findings on both built images; Dependabot is configured; base/service images
+  are digest-pinned; CodeQL workflow and PR dependency-review step are
+  implemented. **Repository settings:** the owner reports (2026-12-27)
+  Dependency graph, Dependabot alerts/security updates, secret
+  scanning/push protection (where available) and `main` branch protection with
+  the six required checks plus force-push/deletion blocking enabled.
+  Dependency graph is independently corroborated via public
+  `/dependency-graph/sbom` `200`; branch protection/required checks and the
+  other toggles remain owner-reported only (unauthenticated API `401`), and a
+  post-enablement PR dependency-review run is pending. **Gaps:** no image
+  signing/attestation or registry publishing; datastore TLS/ACLs, secret
+  manager/rotation and multi-host hardening remain planned. Remote CI was observed: the first push run caught a
   duplicated fake fixture literal in the new CI-config test (Gitleaks job
   failed; fixed in follow-up `d35d5e9`), the follow-up run completed with all
   six jobs successful, and the Phase 19 validation push (`5436c56`, run
@@ -883,7 +890,7 @@ Planned / Accepted.
 | T11 | Token exposed to browser | High | **Implemented** | 4 |
 | T13 | Unbounded log processing | High | **Implemented** bounds (ingestion/parser/comparison/evidence/worker limits/retry/purge) | 6/7/8/9/10/11 |
 | T14 | Archive bomb / zip slip | High | Mitigated by design (no archives) | 6 |
-| T17 | Supply-chain compromise | High | **Implemented — Phase 18** with residual gaps (CI scans, Dependabot, SHA-pinned Actions; branch protection/signing/digest pinning planned) | 2/10/18 |
+| T17 | Supply-chain compromise | High | **Implemented — Phase 18** with residual gaps (CI scans, Dependabot, SHA-pinned Actions/digest pinning; branch protection owner-reported configured 2026-12-27; image signing/registry publishing planned) | 2/10/18 |
 | T19 | Prompt injection | High | Partial (deterministic parser/classifier/comparison/hypotheses; no LLM yet) | 10 |
 | T04 | Webhook replay | Medium | **Implemented** | 5 |
 | T05 | Mass assignment | Medium | **Implemented** | 3 |

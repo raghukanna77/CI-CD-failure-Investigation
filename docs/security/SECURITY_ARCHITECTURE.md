@@ -883,9 +883,10 @@ Implementation assets and the full verified record are in
 - **TLS/ingress (external, not provisioned here):** documented reference
   topology expects a TLS proxy/load balancer in front of loopback `8080`, HTTP
   redirected to HTTPS, `X-Forwarded-Proto https`, `/metrics` blocked publicly,
-  and `RATE_LIMIT_TRUSTED_PROXY_HOPS=1` for the bundled nginx (increase only
-  for additional trusted proxies). Public deployment/TLS certificates and real
-  GitHub OAuth/App credentials were not available locally.
+  and `RATE_LIMIT_TRUSTED_PROXY_HOPS=2` for the approved `Internet → Caddy →
+  nginx → FastAPI` chain (bundled nginx alone would be `1`; change only for
+  trusted proxy changes). Public deployment/TLS certificates and real GitHub
+  OAuth/App credentials were not available locally.
 - **Database least privilege:** runtime `cifi_app` has DML only;
   `audit_logs` UPDATE/DELETE/TRUNCATE and `alembic_version` writes are revoked;
   `CREATE` on `public` is revoked. See section 4.
@@ -961,22 +962,30 @@ Implementation assets and the full verified record are in
   minor/patch updates (max 5 open PRs) for `uv` (`/backend`), `npm`
   (`/frontend`), `github-actions` (`/`), `docker` (`/backend`, `/frontend`)
   and `docker-compose` (`/`). No auto-merge.
-- **CodeQL and dependency review (CodeQL verified; dependency review blocked on
-  repository configuration):** `.github/workflows/codeql.yml` analyzes `python`
+- **CodeQL and dependency review (CodeQL verified; dependency review pending
+  post-enablement PR run):** `.github/workflows/codeql.yml` analyzes `python`
   and `javascript-typescript` with SHA-pinned CodeQL v4.39.7,
   `build-mode: none`, and a least-privilege `security-events: write` analysis
   job; the Security scans job runs pinned `actions/dependency-review-action`
   v5.0.1 on PRs (`fail-on-severity: high`). Static tests and actionlint pass;
   remote CodeQL runs `51989046835` on `99d9ad6` and `52059732806` on `ed028d5`
   succeeded for both languages. Dependency review was skipped on push as
-  intended, then ran and failed on recent Dependabot PR runs because the
-  repository's public dependency-graph page reports **Dependency graph is
-  disabled**; the owner must enable Dependency graph and rerun PR CI.
-- **Branch protection / repository settings (Planned):** required status
-  checks on `main`, Dependency graph, secret scanning/push protection and
-  Dependabot alert/security-update toggles require repository admin rights not
-  available locally; documented with an example API payload in
-  `docs/ci-cd/README.md`.
+  intended, then failed on 2026-12-26 Dependabot PR runs while the repository's
+  public dependency-graph page reported **Dependency graph is disabled**
+  (historical). The owner reports Dependency graph enabled on 2026-12-27;
+  public `/dependency-graph/sbom` now returns `200` SPDX JSON and
+  dependency-graph update runs succeeded (independent corroboration). No
+  post-enablement PR CI run has been observed yet, so rerun PR CI and verify
+  dependency review passes.
+- **Branch protection / repository settings (owner-reported configured
+  2026-12-27; not independently verified):** the owner reports required status
+  checks on `main` (the six checks), Dependency graph, Dependabot
+  alerts/security updates, secret scanning/push protection (where available)
+  and force-push/deletion blocking are configured. Dependency graph is
+  independently corroborated via public `/dependency-graph/sbom` `200` and
+  dependency-graph update runs; branch protection/required checks and the other
+  toggles require repository-admin access not available locally (public API
+  `401`). Documented with an example API payload in `docs/ci-cd/README.md`.
 - **Continuous deployment (Planned):** no registry push, image signing,
   digest promotion or automated deploy workflow exists; deployment remains
   the manual Compose procedure in `docs/deployment/README.md`.
@@ -986,7 +995,7 @@ permissions, no `pull_request_target`, SHA-pinned Actions, `checkout`
 credential persistence disabled, required jobs/triggers, pinned scanner
 digests and pinned service images, fail-closed scan flags, dependency-review
 PR gating, CodeQL least-privilege workflow, gitleaks allowlist narrowness,
-Dependabot coverage and documented **Planned** branch protection/CD).
+Dependabot coverage and documented branch-protection status/**Planned** CD).
 
 **Verified (2026-12-26, including Phase 19 re-run):** local actionlint/
 Gitleaks (20 commits, no leaks)/Semgrep (0 findings)/Bandit/pip-audit/npm
@@ -996,7 +1005,8 @@ audit/Trivy/SBOM and Compose smoke; remote GitHub Actions run `51959969503` on
 duplicated fake fixture literal in `test_ci_config.py` (removed and narrowly
 allowlisted historically in the follow-up). Dependabot opened 13 update PRs
 (none auto-merged); branch protection was not readable without authentication
-and remains **Planned**.
+at that snapshot, and the owner reported it configured on 2026-12-27
+(independent verification pending).
 
 ## 3. Transport and HTTP hardening (implemented)
 
@@ -1053,11 +1063,11 @@ and remains **Planned**.
 |---|---|---|
 | Audit/evidence retention | Automatic audit-log retention/purge; owner/migration role still owns `audit_logs` (runtime-role append-only grants are implemented in Phase 17); optional separate evidence TTL | Post-15 / 17+ |
 | Log/metrics retention | Centralized log shipping/retention, worker HTTP metrics endpoint, distributed tracing/error-tracking SDK; frontend nginx blocks `/metrics` and production Compose publishes only frontend loopback port — external TLS proxy/WAF and network policy still needed | 17+ |
-| Abuse quotas | Per-tenant task quotas and edge/WAF DDoS protection; `RATE_LIMIT_TRUSTED_PROXY_HOPS` must match the deployed proxy chain (Compose sets `1` for bundled nginx) | Post-15 / 17+ |
+| Abuse quotas | Per-tenant task quotas and edge/WAF DDoS protection; `RATE_LIMIT_TRUSTED_PROXY_HOPS` must match the deployed proxy chain (production Compose sets `2` for Caddy + bundled nginx) | Post-15 / 17+ |
 | Frontend hosting | **Implemented Phase 17:** unprivileged nginx static SPA with restrictive CSP/security headers and `/metrics` 404; external TLS terminator not provisioned here | 17 |
 | Investigation | Deterministic engine authoritative; LLM adapter has no tools and only sees redacted evidence | 10 |
 | Containers | **Implemented Phases 17/18 + Phase 23 post-audit:** app containers non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, internal databases, least-privilege runtime DB role, CI Trivy HIGH/CRITICAL scans + CycloneDX SBOM artifacts; PostgreSQL/Redis read-only/tmpfs/cap-drop hardening and digest pinning of Dockerfile/Compose/CI images. **Planned:** image signing/registry publishing, TLS/ACLs to datastores, secret manager, encrypted offsite backups | 17 / 18 / 23 |
-| CI/CD | **Implemented Phase 18 + Phase 23 post-audit:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, digest-pinned base/service images, least-privilege workflow, CodeQL workflow (remote runs successful for both languages) and PR dependency-review step (blocked because repository Dependency graph is disabled). **Planned:** branch protection/required checks, Dependency graph/security settings, secret scanning/push protection, image signing/registry publishing, automated CD | 18 / 23 |
+| CI/CD | **Implemented Phase 18 + Phase 23 post-audit:** Gitleaks, Semgrep, Bandit, pip-audit, npm audit, Trivy image scans/SBOM, Dependabot, SHA-pinned Actions/digest scanner images, digest-pinned base/service images, least-privilege workflow, CodeQL workflow (remote runs successful for both languages) and PR dependency-review step (failed on 2026-12-26 while Dependency graph was disabled; owner reports Dependency graph enabled 2026-12-27, independently corroborated by public `/dependency-graph/sbom` `200`; post-enablement PR run pending). **Owner-reported configured (2026-12-27; not independently verified via unauth API):** branch protection/required checks, Dependency graph/security settings, secret scanning/push protection. **Planned:** image signing/registry publishing, automated CD | 18 / 23 |
 
 ## 6. Verification commands
 

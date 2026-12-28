@@ -191,7 +191,7 @@ def test_ci_docs_document_checks_branch_protection_and_planned_cd() -> None:
     docs = _read(CI_DOCS_PATH)
     for check in REQUIRED_CHECKS:
         assert check in docs, check
-    assert "Branch protection is **Planned" in docs
+    assert "Owner-reported configured (2026-12-27; not independently verified" in docs
     assert "Continuous deployment (Planned)" in docs
     assert "**Planned**" in docs
     assert ".gitleaks.toml" in docs

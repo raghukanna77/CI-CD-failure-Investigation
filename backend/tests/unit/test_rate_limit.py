@@ -66,6 +66,30 @@ def test_forwarded_for_uses_trusted_hop_position() -> None:
     )
 
 
+def test_caddy_plus_nginx_chain_resolves_real_client_ip() -> None:
+    # Internet -> Caddy -> nginx -> FastAPI. Caddy records the real client
+    # address and nginx appends Caddy's loopback peer; with two trusted hops
+    # any client-supplied prefix entries to the left are ignored.
+    forwarded_for = "6.6.6.6, 203.0.113.44, 127.0.0.1"
+    assert (
+        resolve_client_ip(
+            peer_host="172.18.0.5",
+            forwarded_for=forwarded_for,
+            trusted_proxy_hops=2,
+        )
+        == "203.0.113.44"
+    )
+    # A single hop would instead select Caddy's peer address (nginx loopback).
+    assert (
+        resolve_client_ip(
+            peer_host="172.18.0.5",
+            forwarded_for=forwarded_for,
+            trusted_proxy_hops=1,
+        )
+        == "127.0.0.1"
+    )
+
+
 def test_malformed_or_short_forwarded_for_falls_back_to_peer() -> None:
     assert (
         resolve_client_ip(

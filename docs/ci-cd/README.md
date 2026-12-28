@@ -105,22 +105,32 @@ Minor/patch updates are grouped for `uv`, `npm` and `github-actions`; major
 updates open individually. No auto-merge is configured, so every update goes
 through the same CI checks.
 
-**Planned / requires repository settings:** Dependency graph, Dependabot
+**Repository settings (owner-reported 2026-12-27; not independently verified
+unless noted):** the repository owner reports Dependency graph, Dependabot
 alerts and Dependabot security updates, secret scanning and push protection
-must be enabled in GitHub repository settings. CodeQL analysis/upload
+(where available), and `main` branch protection are enabled. Independent
+public evidence corroborates Dependency graph: `/dependency-graph/sbom` now
+returns `200` SPDX JSON and dependency-graph update runs `52064264748` /
+`52065050045` completed `success` (the 2026-12-26 page/endpoint previously
+reported disabled/`404`). Branch protection/required checks and the other
+security toggles are owner-reported only because unauthenticated GitHub APIs
+cannot read them (`401`). CodeQL analysis/upload
 (`.github/workflows/codeql.yml`) ran successfully remotely for both languages
 on `99d9ad6` (run `51989046835`) and on `ed028d5` (run `52059732806`). The PR
-dependency-review action (Security scans job) is skipped on push as intended,
-but failed on recent Dependabot pull-request runs because the repository's
-public dependency-graph page reports **Dependency graph is disabled**. Enable
-Dependency graph in repository security settings, then rerun PR CI and verify
-that benign PRs pass and high/critical dependency changes are blocked.
+dependency-review action (Security scans job) is skipped on push as intended
+and failed on 2026-12-26 Dependabot pull-request runs while Dependency graph
+was disabled; no post-enablement PR CI run has been observed yet. Rerun PR CI
+and verify that benign PRs pass and high/critical dependency changes are
+blocked.
 
 ## Branch protection and required checks
 
-Branch protection is **Planned — not configured by this repository's code or
-verified from local tooling**. The repository owner should enable protection on
-`main` with:
+**Owner-reported configured (2026-12-27; not independently verified from local
+tooling):** the repository owner reports `main` branch protection is configured
+with pull requests required, the six checks below required, and force pushes
+and branch deletion blocked. Unauthenticated tooling cannot read branch
+protection (`401 Requires authentication`), so independent confirmation using
+repository-admin access remains pending. The expected configuration is:
 
 - require a pull request before merging (approvals as appropriate for the team);
 - require status checks to pass and mark these six checks as required:
@@ -130,8 +140,8 @@ verified from local tooling**. The repository owner should enable protection on
 - block force pushes and branch deletion;
 - optionally include administrators.
 
-Example (run by someone with admin rights; not run in this phase because no
-admin token/`gh` is available locally):
+Example reference (run by someone with admin rights; not run in this phase
+because no admin token/`gh` is available locally):
 
 ```bash
 gh api --method PUT repos/OWNER/REPO/branches/main/protection --input - <<'JSON'
@@ -281,8 +291,9 @@ also completed with conclusion **success** and all six jobs successful.
 Dependabot activated immediately after the config landed: its update workflow
 is active and it opened 13 update PRs (major/cross-major updates individually
 plus a grouped backend minor/patch PR); none were auto-merged. Unauthenticated
-tooling cannot read branch protection (`401 Requires authentication`), so
-branch protection/required-check enforcement remains **Planned**, as documented
+tooling cannot read branch protection (`401 Requires authentication`); the
+owner reports branch protection/required-check enforcement configured on
+`main` as of 2026-12-27 (independent verification pending), as documented
 above.
 
 ### Post-audit hardening update (Phase 23, 2026-12-26)
@@ -297,8 +308,13 @@ above.
   remote CI run `51989046889` succeeded for all six jobs and CodeQL run
   `51989046835` succeeded for both languages on `99d9ad6` (later HEAD
   `ed028d5` passed CI `52059732849` and CodeQL `52059732806`); dependency
-  review was skipped on push as intended but failed on recent Dependabot PR
-  runs because **Dependency graph is disabled** in repository settings.
+  review was skipped on push as intended but failed on 2026-12-26 Dependabot PR
+  runs because **Dependency graph was then disabled** in repository settings.
+  The owner reports dependency graph/security settings and branch protection
+  enabled on 2026-12-27; public `/dependency-graph/sbom` now returns `200`
+  (independent corroboration for dependency graph), while a post-enablement PR
+  CI run and admin-level verification of branch protection/security toggles
+  remain pending.
 - Hardened production `postgres`/`redis` containers in
   `docker-compose.prod.yml` with read-only root filesystems, tmpfs mounts,
   `cap_drop: ALL` plus minimum `cap_add`, and `no-new-privileges`; a

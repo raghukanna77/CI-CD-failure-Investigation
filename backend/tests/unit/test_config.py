@@ -2,12 +2,30 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import ValidationError
 
+from app.api.deps import get_github_app_client
 from app.core.config import Settings
+from app.core.exceptions import GitHubAppNotConfiguredError
 
 VALID_URL = "postgresql+psycopg://cifi:local-test-password@localhost:5432/cifi"
+
+
+def _generate_valid_private_key_pem() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+
+
+VALID_PRIVATE_KEY_PEM = _generate_valid_private_key_pem()
 
 
 def test_plain_postgresql_url_is_normalised_to_psycopg() -> None:
@@ -74,6 +92,124 @@ def test_github_app_id_requires_private_key() -> None:
         Settings(_env_file=None, database_url=VALID_URL, github_app_id=123)
 
 
+def test_github_app_id_rejects_empty_private_key_file(tmp_path: Path) -> None:
+    pem_path = tmp_path / "empty.pem"
+    pem_path.write_text("  \n", encoding="utf-8")
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            database_url=VALID_URL,
+            github_app_id=123,
+            github_app_private_key_path=pem_path,
+        )
+
+
+def test_empty_placeholder_pem_is_safe_when_github_app_disabled(tmp_path: Path) -> None:
+    pem_path = tmp_path / "empty.pem"
+    pem_path.write_text("", encoding="utf-8")
+    settings = Settings(
+        _env_file=None,
+        database_url=VALID_URL,
+        github_app_private_key_path=pem_path,
+    )
+
+    assert settings.github_private_key_pem is None
+    assert settings.github_app_configured is False
+
+
+def test_github_app_id_accepts_valid_private_key_file(tmp_path: Path) -> None:
+    pem_path = tmp_path / "valid.pem"
+    pem_path.write_text(VALID_PRIVATE_KEY_PEM, encoding="utf-8")
+    settings = Settings(
+        _env_file=None,
+        database_url=VALID_URL,
+        github_app_id=123,
+        github_app_private_key_path=pem_path,
+    )
+
+    assert settings.github_app_configured is True
+    assert settings.github_private_key_pem == VALID_PRIVATE_KEY_PEM.strip()
+
+
+def test_github_app_id_rejects_invalid_private_key_content_without_echoing_it(
+    tmp_path: Path,
+) -> None:
+    pem_path = tmp_path / "invalid.pem"
+    pem_path.write_text("not-a-private-key-SECRET-CANARY\n", encoding="utf-8")
+
+    with pytest.raises(ValidationError) as excinfo:
+        Settings(
+            _env_file=None,
+            database_url=VALID_URL,
+            github_app_id=123,
+            github_app_private_key_path=pem_path,
+        )
+
+    message = str(excinfo.value)
+    assert "valid PEM-encoded RSA private key" in message
+    assert "SECRET-CANARY" not in message
+
+
+def test_github_app_id_rejects_unreadable_private_key_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pem_path = tmp_path / "unreadable.pem"
+    pem_path.write_text(VALID_PRIVATE_KEY_PEM, encoding="utf-8")
+
+    def _raise_permission_error(self: Path, *args: object, **kwargs: object) -> str:
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(Path, "read_text", _raise_permission_error)
+
+    with pytest.raises(ValidationError) as excinfo:
+        Settings(
+            _env_file=None,
+            database_url=VALID_URL,
+            github_app_id=123,
+            github_app_private_key_path=pem_path,
+        )
+
+    assert "not readable" in str(excinfo.value)
+
+
+def test_disabled_github_app_does_not_parse_invalid_pem_file(tmp_path: Path) -> None:
+    pem_path = tmp_path / "invalid.pem"
+    pem_path.write_text("not-a-private-key\n", encoding="utf-8")
+
+    settings = Settings(
+        _env_file=None,
+        database_url=VALID_URL,
+        github_app_private_key_path=pem_path,
+    )
+
+    assert settings.github_app_configured is False
+
+
+def test_disabled_github_app_does_not_read_or_require_pem_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pem_path = tmp_path / "not-present.pem"
+
+    def _fail_if_read(self: Path) -> bool:
+        raise AssertionError("PEM path must not be read when GITHUB_APP_ID is unset")
+
+    # Production validation must not touch the PEM path when the App is disabled.
+    monkeypatch.setattr(Path, "is_file", _fail_if_read)
+    settings = Settings(
+        _env_file=None,
+        environment="production",
+        database_url=VALID_URL,
+        secret_key="x" * 32,
+        orchestration_backend="celery",
+        redis_url="redis://localhost:6379/0",
+        github_app_private_key_path=pem_path,
+    )
+    assert settings.github_app_configured is False
+    with pytest.raises(GitHubAppNotConfiguredError):
+        get_github_app_client(settings)
+
+
 def test_frontend_url_must_be_http() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, database_url=VALID_URL, frontend_url="javascript:alert(1)")
@@ -101,7 +237,6 @@ def test_webhook_configured_reflects_secret() -> None:
 
 
 def test_production_github_app_requires_webhook_secret() -> None:
-    key = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"
     with pytest.raises(ValidationError):
         Settings(
             _env_file=None,
@@ -109,7 +244,7 @@ def test_production_github_app_requires_webhook_secret() -> None:
             database_url=VALID_URL,
             secret_key="x" * 32,
             github_app_id=123,
-            github_app_private_key=key,
+            github_app_private_key=VALID_PRIVATE_KEY_PEM,
             orchestration_backend="celery",
             redis_url="redis://localhost:6379/0",
         )
@@ -120,7 +255,7 @@ def test_production_github_app_requires_webhook_secret() -> None:
         database_url=VALID_URL,
         secret_key="x" * 32,
         github_app_id=123,
-        github_app_private_key=key,
+        github_app_private_key=VALID_PRIVATE_KEY_PEM,
         github_webhook_secret="webhook-secret",
         orchestration_backend="celery",
         redis_url="redis://localhost:6379/0",

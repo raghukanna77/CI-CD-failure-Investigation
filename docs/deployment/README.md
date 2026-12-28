@@ -6,6 +6,15 @@ host, DNS name or TLS certificate was provisioned or tested in this development
 environment. Multi-host orchestration (Kubernetes/ECS), autoscaling and managed
 PostgreSQL/Redis are out of scope and remain **Planned**.
 
+Owner-approved staging direction (Phase 23): ₹0/month budget, no purchased
+domain, public portfolio demonstration with synthetic CI data only, Oracle
+Cloud Always Free Ampere A1 ARM64 target (2 OCPUs / 12 GB RAM, subject to
+eligibility and capacity), private Cloudflare R2 log bucket, free DuckDNS
+hostname, and host-installed Caddy with Let's Encrypt in front of the existing
+Compose stack. No infrastructure, DNS, certificate, bucket or credential has
+been provisioned. See
+[ARM64_STAGING_DEPLOYMENT.md](../production/ARM64_STAGING_DEPLOYMENT.md).
+
 Operational procedures (updates, rollback, backup/restore, secret rotation,
 incident response) are in [RUNBOOK.md](RUNBOOK.md).
 
@@ -13,9 +22,9 @@ incident response) are in [RUNBOOK.md](RUNBOOK.md).
 
 ```
 Internet
-   │ HTTPS (TLS terminates at your reverse proxy / ingress / load balancer)
+   │ HTTPS (TLS terminates at Caddy on the host; ports 80/443 only)
    ▼
-TLS proxy :443  ── loopback :8080 ──> frontend (nginx-unprivileged, uid 101)
+Caddy :443  ── loopback :8080 ──> frontend (nginx-unprivileged, uid 101)
                                          ├── static SPA + restrictive CSP/security headers
                                          ├── /api/      -> http://api:8000
                                          ├── /health    -> http://api:8000
@@ -26,8 +35,8 @@ TLS proxy :443  ── loopback :8080 ──> frontend (nginx-unprivileged, uid 
                                   api (uvicorn, uid 10001) ──> postgres:5432 (internal network only)
                                                 │            └──> redis:6379 (internal network only)
                                                 ├──> GitHub API / OAuth / webhook (outbound HTTPS)
-                                                └──> log_data volume (or S3-compatible storage)
-worker (Celery, uid 10001) ──> postgres, redis, log_data, GitHub API
+                                                └──> private Cloudflare R2 bucket (staging profile)
+worker (Celery, uid 10001) ──> postgres, redis, R2/log volume, GitHub API
 beat   (Celery beat, uid 10001, single instance) ──> postgres, redis
 migrate (one-shot, DB owner) ──> alembic upgrade head
 db-init (one-shot, psql as postgres superuser) ──> least-privilege cifi_app role + grants
@@ -35,7 +44,8 @@ db-init (one-shot, psql as postgres superuser) ──> least-privilege cifi_app 
 
 Only the frontend port is published, and it is bound to `127.0.0.1` by default.
 PostgreSQL and Redis publish no host ports. The API is only reachable from the
-`edge`/`backend` Docker networks.
+`edge`/`backend` Docker networks. `Caddy` is host-installed and proxies
+`https://<staging-subdomain>.duckdns.org` to `127.0.0.1:8080`.
 
 ## Assets
 
@@ -44,7 +54,7 @@ PostgreSQL and Redis publish no host ports. The API is only reachable from the
 | `backend/Dockerfile` | Multi-stage image for API, worker, beat and migrations. `uv sync --frozen --no-dev --extra s3` from `uv.lock`; runtime is `python:3.13-slim-bookworm`, non-root uid `10001`, no build tools, and `pip` plus its vendored packages are removed (the runtime only executes the pre-built `.venv`). Runnable with a read-only root filesystem. |
 | `frontend/Dockerfile` | Builds the Vite SPA with `node:24-alpine` (`npm ci`) and serves `dist/` with `nginxinc/nginx-unprivileged:1.30.6-alpine` (uid `101`, port `8080`). Unused nginx modules (`xslt`, `geoip`, `image-filter`, `njs`) are removed, nginx is unpinned from the APK world file and `apk upgrade --no-cache` applies current Alpine security updates at build time (nginx 1.30.9 in the verified image). |
 | `frontend/nginx.conf` | Static SPA fallback, same-origin `/api` and `/health` reverse proxy, CSP and security headers, `/metrics` denial, upload cap `1m`. |
-| `docker-compose.prod.yml` | Production-style stack: `postgres`, `redis`, `migrate`, `db-init`, `api`, `worker`, `beat`, `frontend`. App containers use `read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]` and `no-new-privileges:true`; no Docker socket or host bind mounts are used. |
+| `docker-compose.prod.yml` | Production-style stack: `postgres`, `redis`, `migrate`, `db-init`, `api`, `worker`, `beat`, `frontend`. App containers use `read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]` and `no-new-privileges:true`; no Docker socket or arbitrary host bind mounts are used. The only host file mount is the read-only file-backed Compose secret for the GitHub App PEM (`GITHUB_APP_PRIVATE_KEY_FILE`, default `/etc/cifi/github_app.pem`) at `/run/secrets/github_app.pem` in `migrate`, `api`, `worker` and `beat`; file-backed Compose secrets are bind mounts and Compose ignores their `uid`/`gid`/`mode`, so host ownership/mode apply (see below). |
 | `infrastructure/postgres/init-runtime-role.sql` | Creates/updates the `cifi_app` login role and grants DML only; revokes DDL on `public`, `alembic_version` writes and `audit_logs` UPDATE/DELETE/TRUNCATE. |
 | `docker-compose.yml` | Unchanged local-development stack (PostgreSQL + Redis bound to loopback only). |
 | `.env.example` | Documents local and production variables; copy to `.env.production`, never commit. |
@@ -72,11 +82,11 @@ fails closed if required values are missing or weak):
 | `ORCHESTRATION_BACKEND=celery` | Required in production; the API rejects inline mode. Compose also injects `DATABASE_URL` and `REDIS_URL` for containers, overriding localhost values. |
 | `FRONTEND_URL` / `GITHUB_OAUTH_REDIRECT_URI` | Set to your public HTTPS origin, e.g. `https://app.example.com` and `https://app.example.com/api/v1/auth/github/callback`. Register the callback on the GitHub OAuth App. |
 | `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` | GitHub OAuth App credentials. Without them login endpoints return `503 oauth_not_configured`. |
-| `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY` (or `_PATH`), `GITHUB_WEBHOOK_SECRET` | GitHub App credentials and webhook secret. Mount the PEM as a read-only secret file and use `GITHUB_APP_PRIVATE_KEY_PATH` where possible. |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET` | GitHub App credentials and webhook secret. Production Compose mounts the host PEM read-only at `/run/secrets/github_app.pem` using the host-only `GITHUB_APP_PRIVATE_KEY_FILE` (default `/etc/cifi/github_app.pem`) and sets `GITHUB_APP_PRIVATE_KEY_PATH=/run/secrets/github_app.pem` for `migrate`, `api`, `worker` and `beat`. All four services run as uid/gid `10001:10001`; Compose ignores `uid`, `gid` and `mode` for file-backed secrets, so on standard Linux rootful Docker (no userns-remap) own the host PEM by `10001:10001` with mode `0400` (see below; rootless/userns-remap requires mapped host uid/gid). Keep the PEM outside the repository and image. Leave GitHub App variables unset to keep installation endpoints disabled (503): the PEM path is not read/parsed when `GITHUB_APP_ID` is unset, and Compose still requires the host source file at `up`, for which a zero-byte empty non-secret placeholder file (owned `10001:10001`, mode `0400`, outside repo) is safe; it does not validate a real GitHub App integration. Missing, unreadable, empty/whitespace or invalid PEM content fails startup validation when `GITHUB_APP_ID` is set. Inline `GITHUB_APP_PRIVATE_KEY` remains an alternative for non-Compose runs. |
 | `CORS_ALLOW_ORIGINS=[]` | Keep empty for the same-origin nginx deployment. Only add origins if the API is served from a different origin. |
 | `RATE_LIMIT_ENABLED=true` | Production rejects `false`. |
-| `RATE_LIMIT_TRUSTED_PROXY_HOPS=1` | Compose sets `1` because frontend nginx appends the client address to `X-Forwarded-For`. If you add another trusted TLS proxy in front of nginx, update this to match exactly (never trust arbitrary client-supplied headers). |
-| `LOG_STORAGE_BACKEND=local` + `LOG_STORAGE_LOCAL_ROOT=/var/lib/cifi/logs` | Default Compose setup shares the `log_data` volume between API and worker. Use `s3` for multi-host deployments or durable external storage; the image includes the S3 extra. |
+| `RATE_LIMIT_TRUSTED_PROXY_HOPS=2` | Compose sets `2` for the approved `Internet → Caddy → nginx → FastAPI` chain because both Caddy and frontend nginx append the observed client address to `X-Forwarded-For`. Change only if the approved ingress chain changes; never trust arbitrary client-supplied headers. |
+| `LOG_STORAGE_BACKEND=s3` + `LOG_S3_*` | Owner-approved staging profile uses a private Cloudflare R2 bucket (`LOG_S3_ENDPOINT_URL=https://<account-id>.r2.cloudflarestorage.com`, `LOG_S3_REGION=auto`, `LOG_S3_SERVER_SIDE_ENCRYPTION=false`, `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`, `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required`). The app default (`LOG_S3_SERVER_SIDE_ENCRYPTION=true`) is unchanged for AWS S3/MinIO. See [S3_STORAGE_SETUP.md](../production/S3_STORAGE_SETUP.md). |
 | `METRICS_ENABLED=false` (default) | Keep disabled unless scraping is configured. If enabled, `METRICS_BEARER_TOKEN` (16-256 chars) is required and `/metrics` must be scraped on the internal network only. |
 | `DOCS_ENABLED=false` | Default in production. Leave disabled unless you intentionally expose API docs. |
 
@@ -87,6 +97,62 @@ passed to containers via `env_file`; it is never baked into images (both
 `.dockerignore` files exclude `.env*`). A dedicated secret manager / Docker
 Swarm secret / orchestrator secret store is **Planned**; the baseline is a
 `0600` file on the host.
+
+### GitHub App PEM host ownership and permissions
+
+`backend/Dockerfile` ends with `USER 10001:10001`; `migrate`, `api`, `worker`
+and `beat` share that image and have no Compose `user:` override, so all four
+run as uid/gid `10001:10001`. Compose file-backed secrets are read-only bind
+mounts: Compose ignores `uid`, `gid` and `mode` for them (those attributes are
+not specified in `docker-compose.prod.yml`), so host file ownership/mode are
+authoritative. Do not make a real private key world-readable.
+
+For standard Linux rootful Docker without `userns-remap`:
+
+```bash
+# Secure host directory outside the repository
+sudo install -d -o root -g root -m 0700 /etc/cifi
+
+# GitHub App enabled: install real PEM without printing it, then remove source
+sudo install -o 10001 -g 10001 -m 0400 /secure/path/github-app.pem /etc/cifi/github_app.pem
+rm -f /secure/path/github-app.pem
+
+# OR GitHub App intentionally disabled: zero-byte non-secret placeholder
+sudo install -o 10001 -g 10001 -m 0400 /dev/null /etc/cifi/github_app.pem
+
+# Verify ownership/permissions without reading or printing the key
+sudo stat -c '%u:%g %a %n' /etc/cifi/github_app.pem
+# Expected: 10001:10001 400 /etc/cifi/github_app.pem
+sudo namei -l /etc/cifi/github_app.pem
+```
+
+Recommended least privilege is host ownership `10001:10001` and mode `0400`
+(owner-read only; `0600` also works but is broader). The host directory
+`/etc/cifi` is `root:root` `0700`; the rootful Docker daemon can traverse it and
+the container only sees the bind-mounted file at `/run/secrets/github_app.pem`.
+After startup, verify metadata/readability only (`stat`/`os.access`), never
+`cat`/`print` the key. The zero-byte placeholder is safe only when
+`GITHUB_APP_ID` is unset, contains no key material, and does not validate a
+real GitHub App integration; when enabling the App, provide the real
+GitHub-generated PEM. Missing, unreadable, empty/whitespace or invalid PEM
+content fails startup validation closed.
+
+**Rootless Docker / user-namespace remapping (`userns-remap`):** container
+uid/gid `10001:10001` maps to a subordinate host uid/gid (commonly from
+`/etc/subuid`/`/etc/subgid`, starting range + `10001`; inspect daemon
+`userns-remap` config or namespace `uid_map`/`gid_map`). Own the host file by
+that mapped host uid:gid with mode `0400`, ensure directory traversal by the
+mapped identity, and validate with a temporary non-secret fixture before
+installing the real key. Do not blindly chown `10001:10001` or chmod
+world-readable. Docker Desktop's file-sharing layer does not preserve standard
+Linux uid/gid semantics and cannot prove host isolation; validate on the target
+Linux host.
+
+Static `docker compose config` validation and a non-secret Docker fixture probe
+were run locally (Docker Desktop/macOS) for the read-only mount behavior; they
+do not validate standard Linux host isolation, ARM64, or a real GitHub App.
+See [ARM64_STAGING_DEPLOYMENT.md](../production/ARM64_STAGING_DEPLOYMENT.md)
+section 7 for the full procedure and zero-byte placeholder guidance.
 
 ## First deployment
 
@@ -153,17 +219,19 @@ migration environment and enabling PostgreSQL audit triggers are **Planned**.
 ## TLS, reverse proxy and ingress
 
 TLS terminates at an external reverse proxy / load balancer / managed ingress in
-front of the Compose host. The frontend container only serves plain HTTP on
-`127.0.0.1:8080` for that proxy to reach. A minimal nginx TLS terminator
-reference (not provisioned or TLS-tested here) is:
+front of the Compose host. For the approved Oracle/DuckDNS staging target that
+proxy is **host-installed Caddy** with automatic Let's Encrypt certificates.
+The frontend container only serves plain HTTP on `127.0.0.1:8080` for that proxy
+to reach. A minimal nginx TLS terminator reference (not provisioned or
+TLS-tested here) is:
 
 ```nginx
 server {
     listen 443 ssl http2;
-    server_name app.example.com;
+    server_name <staging-subdomain>.duckdns.org;
 
-    ssl_certificate     /etc/letsencrypt/live/app.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/app.example.com/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/<staging-subdomain>.duckdns.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/<staging-subdomain>.duckdns.org/privkey.pem;
 
     add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
 
@@ -181,32 +249,58 @@ server {
 }
 server {
     listen 80;
-    server_name app.example.com;
+    server_name <staging-subdomain>.duckdns.org;
     return 301 https://$host$request_uri;
 }
 ```
 
+Approved Caddy/DuckDNS staging design (not provisioned or TLS-tested here) uses
+a host-installed Caddy systemd service listening on public `80/443` and
+proxying to `127.0.0.1:8080`. Caddy obtains/renews the certificate for the
+owner's free DuckDNS hostname `https://<staging-subdomain>.duckdns.org`,
+redirects HTTP to HTTPS, sets HSTS, and denies `/metrics`:
+
+```caddyfile
+{$CIFI_HOSTNAME} {
+    header Strict-Transport-Security "max-age=63072000; includeSubDomains"
+
+    @metrics path /metrics /metrics/*
+    respond @metrics 404
+
+    reverse_proxy 127.0.0.1:8080
+
+    log {
+        output stdout
+        format json
+    }
+}
+```
+
+See [ARM64_STAGING_DEPLOYMENT.md](../production/ARM64_STAGING_DEPLOYMENT.md)
+for the full Caddy/DuckDNS plan, placeholders and verification steps.
+
 Checklist:
 
-1. Redirect HTTP to HTTPS; only expose 443 publicly. The session cookie is
-   `Secure` in production.
-2. Send `X-Forwarded-Proto https`. Set `RATE_LIMIT_TRUSTED_PROXY_HOPS` to the
-   exact number of proxies you control that append to `X-Forwarded-For` (Compose
-   sets `1` for the bundled nginx; add one if the external TLS proxy also
-   appends). With the wrong value, rate limits key on the proxy address or
-   ignore the header.
-3. Keep `/metrics` blocked at the public ingress. `frontend/nginx.conf` also
-   returns `404` for `/metrics`. Scrape `api:8000/metrics` from inside the
-   Docker network or a private monitoring network.
+1. Redirect HTTP to HTTPS; only expose ports 80 and 443 publicly (80 for
+   Let's Encrypt HTTP-01/redirect). The session cookie is `Secure` in
+   production.
+2. Send `X-Forwarded-Proto https`. `RATE_LIMIT_TRUSTED_PROXY_HOPS=2` in
+   production Compose matches the approved `Internet → Caddy → nginx →
+   FastAPI` chain because Caddy and frontend nginx both append to
+   `X-Forwarded-For`. If the ingress chain changes, update this to the exact
+   number of trusted proxies (never trust arbitrary client-supplied headers).
+3. Keep `/metrics` blocked at the public ingress (Caddy denies it) and at
+   `frontend/nginx.conf` (returns `404`). Scrape `api:8000/metrics` from inside
+   the Docker network or a private monitoring network.
 4. Allow only `/api/v1`, `/health`, `/health/ready` and static SPA routes through
    the frontend. `/docs`, `/redoc` and `/openapi.json` are disabled by default
    in production.
 5. Do not expose PostgreSQL (`5432`) or Redis (`6379`) on any host port. The
    production Compose file does not; keep it that way if you add a proxy or
    sidecar.
-6. Configure HSTS at the TLS terminator (nginx in the container intentionally
-   does not, because plain HTTP between the TLS proxy and nginx would make HSTS
-   misleading).
+6. Configure HSTS at the TLS terminator/Caddy (nginx in the container
+   intentionally does not, because plain HTTP between the TLS proxy and nginx
+   would make HSTS misleading). API responses also send HSTS in production.
 
 CSP on the browser-facing frontend origin (set in `frontend/nginx.conf`):
 `default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors
@@ -271,8 +365,10 @@ Implemented and verified:
   `frontend`, `postgres` and `redis`: read-only root filesystems, `/tmp` tmpfs
   (plus PostgreSQL socket and nginx cache tmpfs where needed), `cap_drop: ALL`
   with only minimum `cap_add` capabilities for the stateful images,
-  `no-new-privileges:true`, no privileged mode, no Docker socket, no host bind
-  mounts.
+  `no-new-privileges:true`, no privileged mode, no Docker socket, no arbitrary
+  host bind mounts (the read-only GitHub App PEM Compose secret is the only
+  host file mount; Compose ignores its `uid`/`gid`/`mode`, so host ownership
+  `10001:10001` and mode `0400` apply on standard Linux rootful Docker).
 - Internal-only PostgreSQL/Redis (no published ports); frontend port bound to
   `127.0.0.1` by default; dedicated `edge`/`backend` bridge networks.
 - Least-privilege runtime DB role; migration owner role isolated to one-shot
@@ -283,7 +379,7 @@ Implemented and verified:
   `Cross-Origin-Opener-Policy`, `server_tokens off`, `/metrics` denied.
 - Production defaults: JSON logs, `Secure` session cookies, docs disabled,
   metrics disabled with required bearer token if enabled, rate limiting
-  required, trusted proxy hops set for the bundled reverse proxy.
+  required, trusted proxy hops set to `2` for the Caddy + bundled nginx chain.
 
 **Planned / not done in Phase 17 (tracked, not claimed as implemented):**
 
@@ -304,10 +400,14 @@ Implemented and verified:
   (Phase 23 post-audit hardening). They still use the image default users and
   password authentication without TLS/ACLs; datastore TLS/ACLs remain
   **Planned**.
-- Secret delivery is a host `0600` env file; Docker secrets / orchestrator
-  secret manager integration is **Planned**. TLS between API/worker and
-  PostgreSQL is **Planned** (Compose network is private, but traffic is not
-  TLS-encrypted).
+- Secret delivery is a host `0600` env file plus a read-only file-backed
+  Compose secret for the GitHub App PEM (`GITHUB_APP_PRIVATE_KEY_FILE` →
+  `/run/secrets/github_app.pem`); Compose ignores `uid`/`gid`/`mode` for
+  file-backed secrets, so host ownership `10001:10001` and mode `0400` (or
+  mapped host uid/gid for rootless/userns-remap) are required. A dedicated
+  secret manager / orchestrator secret store is **Planned**. TLS
+  between API/worker and PostgreSQL is **Planned** (Compose network is private,
+  but traffic is not TLS-encrypted).
 - Backups are manual commands in the runbook; encrypted offsite backup
   automation and restore drills are **Planned**.
 - Centralized log shipping/retention, worker HTTP metrics endpoint, tracing and
@@ -325,6 +425,11 @@ Implemented and verified:
   smoke in Phase 17/19).
 
 ## Verification record (2026-12-26)
+
+> Historical record: this local Compose smoke predates the Phase 23
+> Caddy/DuckDNS, PEM-secret-mount and R2 configuration changes and was not
+> re-run in that round (Docker daemon unavailable). The production Compose
+> smoke used a temporary fake env file.
 
 Run from the repository root with a temporary production-style env file (fake
 credentials, never committed):
